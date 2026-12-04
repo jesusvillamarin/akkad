@@ -1,0 +1,22 @@
+# macOS
+.DS_Store
+
+# Xcode
+xcuserdata/
+DerivedData/
+*.xcuserstate
+
+# SwiftPM
+.build/
+.swiftpm/
+
+# Local configuration and secrets (never commit)
+*.xcconfig.local
+Config/Local.xcconfig
+.env
+.env.*
+
+# Local tooling
+.superpowers/
+.claude/settings.local.json
+.claude/.cc-writes/

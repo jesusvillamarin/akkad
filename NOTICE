@@ -1,0 +1,28 @@
+Akkad
+Copyright (c) 2026 Jesus Villamarin and Akkad contributors
+Licensed under the MIT License (see LICENSE).
+
+This file lists third-party work that Akkad builds on or borrows from.
+Add an entry here whenever code, an algorithm or a significant idea is taken
+from another project, and keep the original license notice with it.
+
+------------------------------------------------------------------------------
+Prior art consulted for audio capture (Core Audio process taps)
+------------------------------------------------------------------------------
+
+The approach for capturing a call application's audio with a Core Audio
+process tap and a private aggregate device is informed by these projects.
+No code from them is included yet; if code is copied or adapted, record the
+file and the upstream license text below, and add an attribution header to the
+affected source file.
+
+- fastrepl/anarlog (CallAudio.swift) - MIT License
+- insidegui/AudioCap - BSD 2-Clause License
+
+------------------------------------------------------------------------------
+Dependencies
+------------------------------------------------------------------------------
+
+Akkad currently has no third-party package dependencies. Build tooling used by
+contributors (not distributed with the app): XcodeGen (MIT), Apple swift-format
+(Apache 2.0, ships with the Swift toolchain).

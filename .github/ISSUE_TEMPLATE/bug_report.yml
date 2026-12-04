@@ -1,0 +1,70 @@
+name: Bug report
+description: Something does not work as expected
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. Please do not paste API keys, and do not attach recordings of other people's voices.
+        For security problems use the Security tab ("Report a vulnerability") instead of this form.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened?
+      description: What did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Start a session with ...
+        2. ...
+    validations:
+      required: true
+  - type: input
+    id: macos
+    attributes:
+      label: macOS version
+      placeholder: "26.0"
+    validations:
+      required: true
+  - type: input
+    id: akkad-version
+    attributes:
+      label: Akkad version or commit
+    validations:
+      required: true
+  - type: dropdown
+    id: call-app
+    attributes:
+      label: Call application
+      options:
+        - Google Chrome
+        - Arc
+        - Brave
+        - Microsoft Edge
+        - Safari
+        - Zoom
+        - Microsoft Teams
+        - Slack
+        - FaceTime
+        - Other
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine
+      options:
+        - Cloud (ElevenLabs)
+        - On-device (Apple)
+  - type: input
+    id: languages
+    attributes:
+      label: Language pair
+      placeholder: "English to Spanish"
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or screenshots
+      description: Redact anything private.

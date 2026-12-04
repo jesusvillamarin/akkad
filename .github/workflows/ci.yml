@@ -1,0 +1,71 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift toolchain
+        run: swift --version
+      - name: Lint
+        run: scripts/lint.sh
+
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Swift toolchain
+        run: swift --version
+      - name: Test AkkadKit
+        run: swift test --package-path Packages/AkkadKit
+
+  # Becomes active once the app target exists (project.yml is added with the app).
+  build-app:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bootstrap
+        if: hashFiles('project.yml') != ''
+        run: scripts/bootstrap.sh
+      - name: Build app
+        if: hashFiles('project.yml') != ''
+        run: xcodebuild -scheme Akkad -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+      - name: Skipped (no app target yet)
+        if: hashFiles('project.yml') == ''
+        run: echo "No project.yml yet; skipping app build."
+
+  pr-title:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - uses: amannn/action-semantic-pull-request@v5
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          scopes: |
+            core
+            audio
+            speech
+            translation
+            assist
+            session
+            app
+            tools
+            ci
+            deps
+            docs
