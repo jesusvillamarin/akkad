@@ -22,12 +22,35 @@ shows the translated sentence to read aloud.
 ```sh
 git clone <your fork or this repository>
 cd akkad
-scripts/bootstrap.sh                          # installs XcodeGen if needed, generates the Xcode project
+cp Config/Local.xcconfig.example Config/Local.xcconfig   # then set your DEVELOPMENT_TEAM
+scripts/bootstrap.sh                          # installs XcodeGen if needed, generates Akkad.xcodeproj
 swift test --package-path Packages/AkkadKit   # run the unit tests
+open Akkad.xcodeproj                          # build and run the Akkad scheme
 ```
 
-The app target is not in the repository yet; for now the logic lives in the `AkkadKit` Swift
-package. See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and
+Or build from the command line:
+
+```sh
+xcodebuild -project Akkad.xcodeproj -scheme Akkad -configuration Debug build
+```
+
+`Akkad.xcodeproj` is generated from `project.yml`; run `scripts/bootstrap.sh` again after
+pulling changes to it. Signing with your own team keeps the macOS permissions granted between
+builds; without a team, set `CODE_SIGN_IDENTITY = -` in `Config/Local.xcconfig` instead and
+grant the permissions again after each build.
+
+### First run
+
+1. Click the Akkad icon in the menu bar, open **Settings…** and paste your ElevenLabs key
+   (Cloud engine) and, for reply suggestions, your Anthropic key. Keys go to the Keychain.
+2. In the menu, pick the languages and the call app (Google Chrome for Meet), then **Start**.
+   The first time, macOS may ask to download the language pack for on-device translation.
+3. Allow **System Audio Recording** when macOS asks (System Settings › Privacy & Security ›
+   Screen & System Audio Recording), and the microphone if you keep "Also transcribe my
+   microphone" on. Use headphones.
+
+The logic lives in the `AkkadKit` Swift package; the app in `App/` is a thin SwiftUI shell.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and
 [docs/architecture.md](docs/architecture.md) for how the pieces fit.
 
 ## Privacy

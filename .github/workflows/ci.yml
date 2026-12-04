@@ -32,20 +32,16 @@ jobs:
       - name: Test AkkadKit
         run: swift test --package-path Packages/AkkadKit
 
-  # Becomes active once the app target exists (project.yml is added with the app).
   build-app:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
-      - name: Bootstrap
-        if: hashFiles('project.yml') != ''
+      - name: Generate Xcode project
         run: scripts/bootstrap.sh
-      - name: Build app
-        if: hashFiles('project.yml') != ''
-        run: xcodebuild -scheme Akkad -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
-      - name: Skipped (no app target yet)
-        if: hashFiles('project.yml') == ''
-        run: echo "No project.yml yet; skipping app build."
+      - name: Build app (unsigned)
+        run: >-
+          xcodebuild -project Akkad.xcodeproj -scheme Akkad -configuration Debug
+          -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 
   pr-title:
     if: github.event_name == 'pull_request'

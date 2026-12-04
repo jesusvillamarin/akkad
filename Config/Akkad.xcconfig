@@ -1,0 +1,4 @@
+// Shared build settings for the Akkad app target (see project.yml for the rest).
+// Personal values live in the git-ignored Local.xcconfig: copy Local.xcconfig.example.
+// The include is optional so CI and fresh clones build without it.
+#include? "Local.xcconfig"

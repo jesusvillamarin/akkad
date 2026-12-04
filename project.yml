@@ -1,0 +1,70 @@
+# XcodeGen spec for the Akkad macOS app. Generate the project with scripts/bootstrap.sh;
+# Akkad.xcodeproj is generated and git-ignored. All logic lives in Packages/AkkadKit.
+name: Akkad
+
+options:
+  bundleIdPrefix: dev.akkad
+  deploymentTarget:
+    macOS: "26.0"
+  createIntermediateGroups: true
+
+packages:
+  AkkadKit:
+    path: Packages/AkkadKit
+
+targets:
+  Akkad:
+    type: application
+    platform: macOS
+    deploymentTarget: "26.0"
+    sources:
+      - path: App
+    # Personal values (DEVELOPMENT_TEAM) come from the git-ignored Config/Local.xcconfig,
+    # which Config/Akkad.xcconfig includes when it exists.
+    configFiles:
+      Debug: Config/Akkad.xcconfig
+      Release: Config/Akkad.xcconfig
+    settings:
+      base:
+        PRODUCT_NAME: Akkad
+        PRODUCT_BUNDLE_IDENTIFIER: dev.akkad.Akkad
+        MARKETING_VERSION: 0.1.0
+        CURRENT_PROJECT_VERSION: 1
+        MACOSX_DEPLOYMENT_TARGET: "26.0"
+        SWIFT_VERSION: "6.0"
+        SWIFT_STRICT_CONCURRENCY: complete
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Akkad.entitlements
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_HARDENED_RUNTIME: YES
+        ENABLE_APP_SANDBOX: NO
+        DEAD_CODE_STRIPPING: YES
+        COMBINE_HIDPI_IMAGES: YES
+    dependencies:
+      - package: AkkadKit
+        product: AkkadCore
+      - package: AkkadKit
+        product: AkkadAudio
+      - package: AkkadKit
+        product: AkkadSpeech
+      - package: AkkadKit
+        product: AkkadTranslation
+      - package: AkkadKit
+        product: AkkadAssist
+      - package: AkkadKit
+        product: AkkadSession
+
+schemes:
+  Akkad:
+    build:
+      targets:
+        Akkad: all
+    run:
+      config: Debug
+    profile:
+      config: Release
+    analyze:
+      config: Debug
+    archive:
+      config: Release

@@ -1,7 +1,8 @@
 # macOS
 .DS_Store
 
-# Xcode
+# Xcode (Akkad.xcodeproj is generated from project.yml by XcodeGen)
+*.xcodeproj
 xcuserdata/
 DerivedData/
 *.xcuserstate

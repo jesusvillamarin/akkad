@@ -1,0 +1,10 @@
+// Copy this file to Config/Local.xcconfig (git-ignored) and fill in your own values.
+
+// Your Apple Developer team ID (Xcode > Settings > Accounts, or developer.apple.com):
+// uncomment the next line and replace the placeholder. A stable signing identity keeps
+// macOS permissions (System Audio Recording, Microphone) granted across rebuilds.
+// DEVELOPMENT_TEAM = ABCDE12345
+
+// No Apple Developer account? Leave DEVELOPMENT_TEAM out and sign to run locally instead.
+// macOS then asks for permissions again after each rebuild.
+// CODE_SIGN_IDENTITY = -

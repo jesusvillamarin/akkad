@@ -33,7 +33,12 @@ let package = Package(
     .testTarget(
       name: "AkkadTranslationTests", dependencies: ["AkkadTranslation", "AkkadAssist", "AkkadCore"]),
     .testTarget(name: "AkkadAssistTests", dependencies: ["AkkadAssist", "AkkadCore"]),
-    .testTarget(name: "AkkadSessionTests", dependencies: ["AkkadSession"]),
+    .testTarget(
+      name: "AkkadSessionTests",
+      dependencies: [
+        "AkkadSession", "AkkadCore", "AkkadAudio", "AkkadSpeech", "AkkadTranslation", "AkkadAssist",
+      ]
+    ),
   ],
   swiftLanguageModes: [.v6]
 )
