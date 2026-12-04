@@ -138,6 +138,66 @@ private let messages = [ChatMessage.user("hello")]
           model: "claude-opus-5-5", system: system, messages: messages, schema: nil))
   }
 
+  @Test func sendsTheClientsEffort() async throws {
+    StubURLProtocol.reset(.init(chunks: [start, stop("end_turn")]))
+    let high = client().with(effort: .high)
+    #expect(high.effort == .high)
+    _ = try await collect(high.streamText(system: system, messages: messages, schema: nil))
+    let request = try #require(StubURLProtocol.requests.first)
+    let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+    #expect((body["output_config"] as? [String: Any])?["effort"] as? String == "high")
+  }
+
+  @Test func haikuGetsNoFallbackBetaHeader() async throws {
+    StubURLProtocol.reset(.init(chunks: [start, stop("end_turn")]))
+    let haiku = ClaudeClient(
+      apiKey: key, model: "claude-haiku-5-5", session: StubURLProtocol.session())
+    _ = try await collect(haiku.streamText(system: system, messages: messages, schema: nil))
+    let request = try #require(StubURLProtocol.requests.first)
+    let headers = Dictionary(
+      uniqueKeysWithValues: request.headers.map { ($0.key.lowercased(), $0.value) })
+    #expect(headers["anthropic-beta"] == nil)
+    #expect(headers["anthropic-version"] == "2026-10-21")
+    let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+    #expect(body["fallbacks"] == nil)
+  }
+
+  @Test func warmUpOpensTheConnectionWithoutKeyOrTranscript() async throws {
+    // Whatever the API answers (here a 401) is ignored: warming never fails.
+    StubURLProtocol.reset(.init(status: 401, chunks: ["{}"]))
+    await client().warmUp()
+    let request = try #require(StubURLProtocol.requests.first)
+    #expect(StubURLProtocol.requests.count == 1)
+    #expect(request.method == "HEAD")
+    #expect(request.url?.host() == "api.anthropic.com")
+    #expect(request.body.isEmpty)
+    let headers = request.headers.map { $0.key.lowercased() }
+    #expect(!headers.contains("x-api-key"))
+    #expect(request.url?.absoluteString.contains(key) == false)
+  }
+
+  @Test func assistantWarmUpWarmsItsClient() async throws {
+    StubURLProtocol.reset(.init(status: 405))
+    let pair = LanguagePair(
+      theirs: Locale.Language(identifier: "es"), mine: Locale.Language(identifier: "en"))
+    await Assistant(client: client(), pair: pair).warmUp()
+    #expect(StubURLProtocol.requests.map(\.method) == ["HEAD"])
+  }
+
+  @Test func clientsShareOneEphemeralSessionByDefault() {
+    let first = ClaudeClient(apiKey: "a", model: "claude-opus-5-5")
+    let second = ClaudeClient(apiKey: "b", model: "claude-haiku-5-5")
+    // One session, so the connection warmed by one request is reused by the next.
+    #expect(first.session === second.session)
+    #expect(first.session !== URLSession.shared)
+    let configuration = first.session.configuration
+    #expect(configuration.urlCache == nil || configuration.urlCache?.diskCapacity == 0)
+    // No cookies are kept or sent: nothing ties one request to the next beyond the key.
+    #expect(!configuration.httpShouldSetCookies)
+    #expect(configuration.httpCookieStorage == nil)
+    #expect(configuration.httpCookieAcceptPolicy == .never)
+  }
+
   @Test func assistantRequestSendsTheBuilderBody() async throws {
     StubURLProtocol.reset(.init(chunks: [start, stop("end_turn")]))
     let pair = LanguagePair(
@@ -278,5 +338,88 @@ private let messages = [ChatMessage.user("hello")]
     var dumped = ""
     dump(client, to: &dumped)
     #expect(!dumped.contains(key))
+  }
+}
+
+private let modelsPage = #"""
+  {"data": [
+    {"type": "model", "id": "claude-opus-5-5", "display_name": "Claude Opus 5.5",
+     "capabilities": {"structured_outputs": {"supported": true},
+       "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true},
+         "high": {"supported": true}, "xhigh": {"supported": true}, "max": {"supported": true}}}},
+    {"type": "model", "id": "claude-opus-4-5", "display_name": "Claude Opus 4.5",
+     "capabilities": {"structured_outputs": {"supported": true},
+       "effort": {"supported": true, "low": {"supported": true}, "medium": {"supported": true},
+         "high": {"supported": true}, "xhigh": {"supported": false}, "max": {"supported": false}}}},
+    {"type": "model", "id": "claude-haiku-4-5", "display_name": "Claude Haiku 4.5",
+     "capabilities": {"structured_outputs": {"supported": true},
+       "effort": {"supported": false}}},
+    {"type": "model", "id": "claude-old", "display_name": "Old",
+     "capabilities": {"structured_outputs": {"supported": false}}},
+    {"type": "model", "id": "claude-new", "display_name": "New"}
+  ], "has_more": true, "first_id": "claude-opus-5-5", "last_id": "claude-new"}
+  """#
+
+// Same suite as `ClaudeClientTests`: the stub's state is shared, so these must not run in
+// parallel with it.
+extension ClaudeClientTests {
+  @Test func listsModelsWithTheirEffortLevels() async throws {
+    // The stub serves the same page every time, `has_more` included: the list stops when the
+    // cursor stops moving and keeps each model once.
+    StubURLProtocol.reset(.init(chunks: [modelsPage]))
+    let models = try await ClaudeModels.list(apiKey: key, session: StubURLProtocol.session())
+
+    #expect(
+      models.map(\.id) == ["claude-opus-5-5", "claude-opus-4-5", "claude-haiku-4-5", "claude-new"])
+    #expect(models[0].displayName == "Claude Opus 5.5")
+    #expect(models[0].efforts == Effort.allCases)
+    #expect(models[1].efforts == [.low, .medium, .high])
+    #expect(models[2].efforts.isEmpty)
+    #expect(models[3].efforts == Effort.allCases)
+    #expect(StubURLProtocol.requests.count == 2)
+
+    let first = try #require(StubURLProtocol.requests.first)
+    #expect(first.method == "GET")
+    #expect(first.url?.path() == "/v1/models")
+    #expect(first.url?.absoluteString.contains(key) == false)
+    let headers = Dictionary(
+      uniqueKeysWithValues: first.headers.map { ($0.key.lowercased(), $0.value) })
+    #expect(headers["x-api-key"] == key)
+    #expect(headers["anthropic-version"] == "2026-10-21")
+    #expect(StubURLProtocol.requests[1].url?.query()?.contains("after_id=claude-new") == true)
+  }
+
+  @Test func httpErrorsAreRedacted() async throws {
+    StubURLProtocol.reset(
+      .init(
+        status: 401,
+        chunks: [
+          #"{"type":"error","error":{"type":"authentication_error","message":"bad \#(key)"}}"#
+        ]))
+    await #expect(
+      throws: ClaudeError.http(status: 401, type: "authentication_error", message: "bad [key]")
+    ) {
+      try await ClaudeModels.list(apiKey: key, session: StubURLProtocol.session())
+    }
+  }
+
+  @Test func emptyKeyFailsWithoutARequest() async throws {
+    StubURLProtocol.reset(.init(chunks: [modelsPage]))
+    await #expect(throws: ClaudeError.missingAPIKey) {
+      try await ClaudeModels.list(apiKey: "", session: StubURLProtocol.session())
+    }
+    #expect(StubURLProtocol.requests.isEmpty)
+  }
+
+  @Test func effortFallsBackToTheNearestSupportedLevel() {
+    let all = ClaudeModelInfo(id: "a", displayName: "A")
+    #expect(all.effort(for: .max) == .max)
+    let upToHigh = ClaudeModelInfo(id: "b", displayName: "B", efforts: [.low, .medium, .high])
+    #expect(upToHigh.effort(for: .max) == .high)
+    #expect(upToHigh.effort(for: .low) == .low)
+    let onlyHigh = ClaudeModelInfo(id: "c", displayName: "C", efforts: [.high])
+    #expect(onlyHigh.effort(for: .low) == .high)
+    let none = ClaudeModelInfo(id: "d", displayName: "D", efforts: [])
+    #expect(none.effort(for: .low) == nil)
   }
 }

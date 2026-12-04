@@ -39,8 +39,18 @@ import Foundation
 //   assumes so and emits `.committed(text)` then `.turnEnded`.
 // - That a manual `commit: true` is accepted under `turn_prediction` (used once, when the audio
 //   ends, to flush the last segment; a bounded wait covers the case where it isn't).
+// - What makes the server answer `input_error`. Akkad never sends a commit without audio: the
+//   final commit carries at least 10 ms (the tail, padded with zeros), in case an empty commit
+//   is refused. An `input_error` in reply to the final commit ends the run without losing the
+//   partial that was showing; at any other time it stays fatal.
 // - Whether the server closes the socket after an error message. Akkad reconnects itself on
 //   recoverable errors either way.
+// - What `insufficient_audio_activity` measures: whether the all-zero silence padding Akkad
+//   sends during quiet stretches counts as audio activity (then the error should never come)
+//   or not (then the server ends sessions during long silences). Akkad treats it as an
+//   expected idle close: it closes that session itself and reconnects quietly, with no
+//   `.connectionLost`/`.reconnected` (so no "reconnecting" flicker) and without spending the
+//   reconnect budget. See `ElevenLabsLane` for the pacing.
 // - Why `session_started.config.commit_strategy` documents only `manual`/`vad` although the
 //   query parameter accepts `turn_prediction`.
 
@@ -80,6 +90,8 @@ enum ElevenLabsServerMessage: Equatable, Sendable {
   case recoverableError(String)
   /// An error that reconnecting can't fix (bad key, no quota, terms, bad request).
   case fatalError(String)
+  /// `insufficient_audio_activity`: the server ends an idle session (long silence).
+  case idleClose
   /// Anything else: warnings, timestamps, diarization, unknown or malformed messages.
   case ignored
 
@@ -92,7 +104,7 @@ enum ElevenLabsServerMessage: Equatable, Sendable {
       return [.partial(text)]
     case .committedTranscript(let text):
       return text.isEmpty ? [.turnEnded] : [.committed(text), .turnEnded]
-    case .sessionStarted, .recoverableError, .fatalError, .ignored:
+    case .sessionStarted, .recoverableError, .fatalError, .idleClose, .ignored:
       return []
     }
   }
@@ -101,7 +113,7 @@ enum ElevenLabsServerMessage: Equatable, Sendable {
   var isHealthy: Bool {
     switch self {
     case .sessionStarted, .partialTranscript, .committedTranscript: true
-    case .recoverableError, .fatalError, .ignored: false
+    case .recoverableError, .fatalError, .idleClose, .ignored: false
     }
   }
 }
@@ -115,8 +127,11 @@ enum ElevenLabsMessages {
     "error", "rate_limited", "queue_overflow", "resource_exhausted",
     "session_time_limit_exceeded", "transcriber_error",
   ]
-  // `commit_throttled` and `insufficient_audio_activity` are ignored: neither is fixed by a new
-  // session, and if the server closes the socket the receive failure triggers a reconnect.
+  static let idleCloseType = "insufficient_audio_activity"
+  /// Fatal, except in reply to the final commit (see `ElevenLabsLane.handle`).
+  static let inputErrorType = "input_error"
+  // `commit_throttled` is ignored: a new session doesn't fix it, and if the server closes the
+  // socket the receive failure triggers a reconnect.
 
   private struct InputAudioChunk: Encodable {
     let messageType = "input_audio_chunk"
@@ -178,6 +193,7 @@ enum ElevenLabsMessages {
     case "session_started": return .sessionStarted
     case "partial_transcript": return .partialTranscript(body)
     case "committed_transcript": return .committedTranscript(body)
+    case idleCloseType: return .idleClose
     case let type where fatalErrorTypes.contains(type): return .fatalError(type)
     case let type where recoverableErrorTypes.contains(type): return .recoverableError(type)
     default: return .ignored

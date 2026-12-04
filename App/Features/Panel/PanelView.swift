@@ -4,10 +4,10 @@ import AkkadSession
 import AppKit
 import SwiftUI
 
-/// The floating panel (design §5.7): status bar, the latest lines (translation large, original
-/// small), the grey line still being spoken, term notes, reply suggestions (click to copy),
-/// the say-it card and its footer (hold to dictate, or type). Built to be read at a glance
-/// during a call.
+/// The floating panel (design §5.7): status bar (with the translator in use), the latest
+/// lines (translation large, original small), the grey line still being spoken, term notes,
+/// reply suggestions (click to copy), the say-it card and its footer (hold to dictate, or
+/// type). Built to be read at a glance during a call.
 struct PanelView: View {
   let model: AppModel
 
@@ -73,10 +73,21 @@ private struct StatusBar: View {
         StatusDot(status: status)
         Text(label(for: status))
           .font(.callout.weight(.medium))
+          .lineLimit(1)
+          .layoutPriority(1)
         Text("· \(shown.targetApp.shortName) · \(pairLabel)")
           .font(.callout)
           .foregroundStyle(.secondary)
           .lineLimit(1)
+        if let translation = model.sessionTranslation {
+          // Never truncated: the app and pair above give way first.
+          Text("· \(translation.label)")
+            .font(.callout)
+            .foregroundStyle(.tertiary)
+            .fixedSize()
+            .help(translation.help)
+            .accessibilityLabel("Translation: \(translation.label)")
+        }
         Spacer(minLength: 4)
         if model.isRunning {
           PanelIconButton(symbol: "pause.fill", help: "Stop listening") {
@@ -295,9 +306,11 @@ private struct SuggestionsView: View {
         Text(suggestion.text)
           .font(.body)
           .foregroundStyle(.primary)
-        Text(suggestion.translation)
-          .font(.caption)
-          .foregroundStyle(.secondary)
+        if !suggestion.translation.isEmpty {
+          Text(suggestion.translation)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
       }
       .fixedSize(horizontal: false, vertical: true)
       .frame(maxWidth: .infinity, alignment: .leading)
@@ -379,7 +392,7 @@ private struct SayItCardView: View {
           .help("Copy to paste in the call's chat")
         }
       } else if !card.isWorking {
-        Text("Couldn't translate that. Try again.")
+        Text(card.notice ?? "Couldn't translate that. Try again.")
           .font(.callout)
           .foregroundStyle(.orange)
       }

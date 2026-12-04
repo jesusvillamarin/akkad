@@ -119,6 +119,15 @@ private func committed(_ text: String) -> String {
   #"{"message_type":"committed_transcript","text":"\#(text)"}"#
 }
 
+private let idleClose = #"{"message_type":"insufficient_audio_activity","error":"idle"}"#
+
+private func commitFlags(_ messages: [String]) throws -> [Bool] {
+  try messages.map { text in
+    let object = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
+    return try #require(object?["commit"] as? Bool)
+  }
+}
+
 private func chunk(_ count: Int = 160) -> AudioChunk {
   AudioChunk(samples: Array(repeating: 7, count: count), sampleRate: 16_000, time: .now)
 }
@@ -137,12 +146,16 @@ private func waitUntil(_ condition: () async -> Bool) async throws {
 }
 
 private func sentSampleCounts(_ messages: [String]) throws -> [Int] {
-  try messages.map { text in
-    let object = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any]
-    let base64 = try #require(object?["audio_base_64"] as? String)
-    return try #require(Data(base64Encoded: base64)).count / 2
-  }
+  try messages.map { try sentBytes($0).count / 2 }
 }
+
+private func sentBytes(_ message: String) throws -> Data {
+  let object = try JSONSerialization.jsonObject(with: Data(message.utf8)) as? [String: Any]
+  let base64 = try #require(object?["audio_base_64"] as? String)
+  return try #require(Data(base64Encoded: base64))
+}
+
+private let inputError = #"{"message_type":"input_error","error":"no audio"}"#
 
 private let english = Locale.Language(identifier: "en")
 
@@ -176,7 +189,8 @@ private let english = Locale.Language(identifier: "en")
     let transport = FakeTransport()
     let factory = TransportFactory([transport])
     let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
-    let events = try await makeProvider(factory).start(language: english, audio: audio)
+    let events = try await makeProvider(factory, finalCommitTimeout: .milliseconds(20))
+      .start(language: english, audio: audio)
 
     for _ in 0..<12 { audioContinuation.yield(chunk()) }
     // A chunk at another rate is dropped.
@@ -187,10 +201,203 @@ private let english = Locale.Language(identifier: "en")
     for await event in events { received.append(event) }
 
     #expect(received.isEmpty)
-    // 12 x 160 = 1920 samples: two full 800-sample messages; the 320-sample tail is dropped
-    // because nothing was pending, so no final commit was needed.
-    #expect(try sentSampleCounts(await transport.sent) == [800, 800])
+    // 12 x 160 = 1920 samples: two full 800-sample messages, then the 320-sample tail with the
+    // final commit (the server never answers it here, so the bounded wait ends the stream).
+    #expect(try sentSampleCounts(await transport.sent) == [800, 800, 320])
+    #expect(try commitFlags(await transport.sent) == [false, false, true])
     #expect(await transport.isClosed)
+  }
+
+  @Test func shortUtteranceWithoutAPartialIsCommittedWhenTheAudioEnds() async throws {
+    // A 0.63 s push-to-talk: the server has shown no partial yet when the key is released.
+    let transport = FakeTransport()
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, finalCommitTimeout: .seconds(30))
+      .start(language: english, audio: audio)
+
+    for _ in 0..<63 { audioContinuation.yield(chunk()) }
+    audioContinuation.finish()
+    try await waitUntil { await transport.sent.count == 13 }
+    // Twelve 50 ms batches, then the 30 ms tail flushed with `commit: true`.
+    #expect(try sentSampleCounts(await transport.sent) == Array(repeating: 800, count: 12) + [480])
+    #expect(try commitFlags(await transport.sent) == Array(repeating: false, count: 12) + [true])
+    await transport.push(committed("Hola."))
+
+    var received: [SpeechEvent] = []
+    for await event in events { received.append(event) }
+    #expect(received == [.committed("Hola."), .turnEnded])
+    #expect(await transport.isClosed)
+  }
+
+  @Test func audioEndingRightAfterAServerCommitFinishesAtOnce() async throws {
+    let transport = FakeTransport()
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    // A 30 s wait would hang this test if the provider waited for a commit.
+    let events = try await makeProvider(factory, finalCommitTimeout: .seconds(30))
+      .start(language: english, audio: audio)
+
+    for _ in 0..<5 { audioContinuation.yield(chunk()) }
+    try await waitUntil { await transport.sent.count == 1 }
+    await transport.push(committed("Hi."))
+    var received: [SpeechEvent] = []
+    for await event in events {
+      received.append(event)
+      if event == .turnEnded { audioContinuation.finish() }
+    }
+    #expect(received == [.committed("Hi."), .turnEnded])
+    // Nothing was sent after the server's commit, so no final commit either.
+    #expect(try commitFlags(await transport.sent) == [false])
+  }
+
+  @Test func idleClosesReconnectQuietlyWithoutSpendingTheBudget() async throws {
+    // Each idle close comes after a long stretch of (padded) silence. More cycles than
+    // `maxReconnects`: none of them may end the stream or reach the session as a reconnect.
+    let cycles = 4
+    let transports = (0...cycles).map { _ in
+      FakeTransport(steps: [.message(#"{"message_type":"session_started","session_id":"s"}"#)])
+    }
+    let factory = TransportFactory(transports)
+    let sleeper = SleepRecorder()
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, maxReconnects: 2, sleeper: sleeper)
+      .start(language: english, audio: audio)
+    let reader = Task {
+      var received: [SpeechEvent] = []
+      for await event in events {
+        received.append(event)
+        if event == .turnEnded { audioContinuation.finish() }
+      }
+      return received
+    }
+
+    for cycle in 0..<cycles {
+      let current = transports[cycle]
+      // 5 s of audio, 100 messages, on this connection.
+      while await current.sent.count < 100 {
+        audioContinuation.yield(chunk(800))
+        try await Task.sleep(for: .milliseconds(1))
+      }
+      await current.push(idleClose)
+      try await waitUntil { factory.made.count == cycle + 2 }
+      try await waitUntil { await current.isClosed }
+    }
+    let last = transports[cycles]
+    for _ in 0..<5 { audioContinuation.yield(chunk()) }
+    try await waitUntil { await !last.sent.isEmpty }
+    await last.push(committed("still here"))
+
+    #expect(await reader.value == [.committed("still here"), .turnEnded])
+    // An idle close after a long connection is an ordinary idle timeout: reconnect at once.
+    #expect(sleeper.recorded.isEmpty)
+  }
+
+  @Test func idleClosesInQuickSuccessionBackOff() async throws {
+    // A server that closes every new session at once must not be hammered: the first quiet
+    // reconnect is immediate, the repeats wait 0.5 s, 1 s, 2 s ...
+    let closing = (0..<4).map { _ in FakeTransport(steps: [.message(idleClose)]) }
+    let factory = TransportFactory(closing) { FakeTransport() }
+    let sleeper = SleepRecorder()
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, maxReconnects: 2, sleeper: sleeper)
+      .start(language: english, audio: audio)
+    try await waitUntil { factory.made.count == 5 }
+    try await waitUntil { sleeper.recorded.count == 3 }
+    audioContinuation.finish()
+    var received: [SpeechEvent] = []
+    for await event in events { received.append(event) }
+    #expect(received.isEmpty)
+    #expect(sleeper.recorded == [.milliseconds(500), .seconds(1), .seconds(2)])
+    #expect(factory.made.count == 5)
+  }
+
+  @Test func idleCloseWithAPartialShowingIsAnOrdinaryReconnect() async throws {
+    // The session must hear `.connectionLost` to keep the uncommitted words.
+    let first = FakeTransport(steps: [.message(partial("hola")), .message(idleClose)])
+    let second = FakeTransport()
+    let factory = TransportFactory([first, second])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory).start(language: english, audio: audio)
+    var received: [SpeechEvent] = []
+    for await event in events {
+      received.append(event)
+      if event == .reconnected { audioContinuation.finish() }
+    }
+    #expect(received == [.partial("hola"), .connectionLost, .reconnected])
+  }
+
+  @Test func idleCloseWhileWaitingForTheFinalCommitFinishes() async throws {
+    let transport = FakeTransport()
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, finalCommitTimeout: .seconds(30))
+      .start(language: english, audio: audio)
+    for _ in 0..<5 { audioContinuation.yield(chunk()) }
+    audioContinuation.finish()
+    try await waitUntil { await transport.sent.count == 2 }
+    await transport.push(idleClose)
+    var received: [SpeechEvent] = []
+    for await event in events { received.append(event) }
+    #expect(received.isEmpty)
+    #expect(factory.made.count == 1)
+  }
+
+  @Test func anEmptyTailStillCommitsTenMillisecondsOfSilence() async throws {
+    // The audio ends right on a batch boundary: the commit must still carry audio, so the
+    // server never sees a commit without any (an `input_error` risk).
+    let transport = FakeTransport()
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, finalCommitTimeout: .seconds(30))
+      .start(language: english, audio: audio)
+    for _ in 0..<5 { audioContinuation.yield(chunk()) }
+    audioContinuation.finish()
+    try await waitUntil { await transport.sent.count == 2 }
+    let sent = await transport.sent
+    #expect(try sentSampleCounts(sent) == [800, 160])
+    #expect(try commitFlags(sent) == [false, true])
+    #expect(try sentBytes(sent[1]).allSatisfy { $0 == 0 })
+    await transport.push(committed("Sí."))
+    var received: [SpeechEvent] = []
+    for await event in events { received.append(event) }
+    #expect(received == [.committed("Sí."), .turnEnded])
+  }
+
+  @Test func anInputErrorAnsweringTheFinalCommitKeepsTheShownWords() async throws {
+    let transport = FakeTransport()
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory, finalCommitTimeout: .seconds(30))
+      .start(language: english, audio: audio)
+    for _ in 0..<5 { audioContinuation.yield(chunk()) }
+    try await waitUntil { await transport.sent.count == 1 }
+    await transport.push(partial("hola"))
+    var received: [SpeechEvent] = []
+    for await event in events {
+      received.append(event)
+      if event == .partial("hola") {
+        audioContinuation.finish()
+        try await waitUntil { await transport.sent.count == 2 }
+        await transport.push(inputError)
+      }
+    }
+    // The run ends as if the server had committed what it showed.
+    #expect(received == [.partial("hola"), .committed("hola"), .turnEnded])
+    #expect(factory.made.count == 1)
+    #expect(await transport.isClosed)
+  }
+
+  @Test func anInputErrorWhileStreamingIsStillFatal() async throws {
+    let transport = FakeTransport(steps: [.message(partial("hola")), .message(inputError)])
+    let factory = TransportFactory([transport])
+    let (audio, audioContinuation) = AsyncStream<AudioChunk>.makeStream()
+    let events = try await makeProvider(factory).start(language: english, audio: audio)
+    var received: [SpeechEvent] = []
+    for await event in events { received.append(event) }
+    audioContinuation.finish()
+    #expect(received == [.partial("hola"), .failed("ElevenLabs input_error")])
+    #expect(factory.made.count == 1)
   }
 
   @Test func emitsPartialsAndTurnPredictionCommits() async throws {
@@ -376,7 +583,7 @@ private let english = Locale.Language(identifier: "en")
     for await event in events { received.append(event) }  // ends without the audio ending
     audioContinuation.finish()
 
-    #expect(received == [.connectionLost])
+    #expect(received == [.connectionLost, .failed("ElevenLabs connection lost")])
     #expect(factory.made.count == 1 + 6)
     var connects = 0
     for transport in factory.made { connects += await transport.connectCount }
@@ -401,7 +608,7 @@ private let english = Locale.Language(identifier: "en")
     #expect(
       received == [
         .connectionLost, .reconnected, .connectionLost, .reconnected, .connectionLost,
-        .reconnected, .connectionLost,
+        .reconnected, .connectionLost, .failed("ElevenLabs connection lost"),
       ])
     #expect(factory.made.count == 1 + 3)
   }
@@ -418,7 +625,7 @@ private let english = Locale.Language(identifier: "en")
     for await event in events { received.append(event) }
     audioContinuation.finish()
 
-    #expect(received.isEmpty)
+    #expect(received == [.failed("ElevenLabs auth_error")])
     #expect(factory.made.count == 1)
     #expect(await transport.isClosed)
   }

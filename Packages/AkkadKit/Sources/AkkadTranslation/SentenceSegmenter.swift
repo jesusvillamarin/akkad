@@ -5,10 +5,15 @@ import NaturalLanguage
 public struct SentenceUnit: Sendable, Equatable {
   public let id: UUID
   public let text: String
+  /// When the sentence's final text first appeared in the partials (about when the speaker
+  /// finished saying it), for sentences emitted because they stayed stable. `nil` for flushed
+  /// text (pause, commit), where the caller knows better when the speech ended.
+  public let completedAt: ContinuousClock.Instant?
 
-  public init(id: UUID = UUID(), text: String) {
+  public init(id: UUID = UUID(), text: String, completedAt: ContinuousClock.Instant? = nil) {
     self.id = id
     self.text = text
+    self.completedAt = completedAt
   }
 }
 
@@ -128,7 +133,7 @@ public struct SentenceSegmenter: Sendable {
   private mutating func drainStable(at: ContinuousClock.Instant) -> [SentenceUnit] {
     var units: [SentenceUnit] = []
     while let first = candidates.first, at - first.since >= stableAfter {
-      units.append(SentenceUnit(text: first.text))
+      units.append(SentenceUnit(text: first.text, completedAt: first.since))
       emittedCount = first.end
       candidates.removeFirst()
     }

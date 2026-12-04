@@ -1,3 +1,4 @@
+import AkkadCore
 import Foundation
 
 /// One block of the top-level `system` prompt.
@@ -65,15 +66,19 @@ public enum ClaudeError: Error, Equatable, Sendable {
 
 /// Minimal streaming client for the Claude Messages API.
 ///
-/// Every request goes to `POST https://api.anthropic.com/v1/messages` with `stream: true`,
-/// `output_config.effort = "low"` (thinking stays adaptive; on `claude-opus-5-5` it cannot be
-/// turned off, so low effort is the latency lever) and server-side refusal fallbacks
-/// (`fallbacks: "default"`, beta `server-side-fallback-2026-07-01`).
+/// Every request goes to `POST https://api.anthropic.com/v1/messages` with `stream: true` and
+/// the client's `output_config.effort` (`low` unless set; `nil` leaves the field out, for
+/// models without effort such as Claude Haiku 4.5). Thinking is left at the model's default;
+/// on `claude-opus-5-5` it cannot be turned off, so effort is the latency lever.
 ///
-/// `fallbacks: "default"` and its beta header are sent for every model, not only the ones
-/// that document server-side fallback. Assumption: a model without server-side fallback
-/// ignores them (not yet verified against the live API; if one rejects them with a 400, send
-/// them only for models that support fallback).
+/// Server-side refusal fallbacks (`fallbacks: "default"`, beta
+/// `server-side-fallback-2026-07-01`) are sent only for models that document them; see
+/// `supportsServerSideFallback`. Claude Haiku 5.5 has none.
+///
+/// Connections: by default every client uses one shared ephemeral `URLSession`
+/// (`defaultSession`: nothing cached or stored on disk, and no cookies kept or sent), so a
+/// connection opened by `warmUp()` or an earlier request is reused and a turn's request skips
+/// the DNS + TLS setup.
 ///
 /// The API key travels only in the `x-api-key` header. It is never put in URLs, errors or
 /// logs, and the client's description and mirror redact it.
@@ -81,25 +86,60 @@ public struct ClaudeClient: Sendable {
   public static let endpoint = URL(string: "https://api.anthropic.com/v1/messages")!
   public static let apiVersion = "2026-10-21"
   public static let fallbackBeta = "server-side-fallback-2026-07-01"
-  public static let effort = "low"
+  public static let defaultEffort = Effort.low
   /// Thinking counts against `max_tokens`, so leave room above the short visible output.
   public static let maxTokens = 4_096
 
-  public let model: String
-  private let apiKey: String
-  private let session: URLSession
+  /// The session clients share unless given another one. Ephemeral, and cookies are off: the
+  /// API needs none, and a cookie the server sets must not follow later requests.
+  public static let defaultSession: URLSession = {
+    let configuration = URLSessionConfiguration.ephemeral
+    configuration.httpShouldSetCookies = false
+    configuration.httpCookieAcceptPolicy = .never
+    configuration.httpCookieStorage = nil
+    return URLSession(configuration: configuration)
+  }()
 
-  public init(apiKey: String, model: String, session: URLSession = .shared) {
+  public let model: String
+  /// `nil` sends no `effort` field.
+  public let effort: Effort?
+  private let apiKey: String
+  let session: URLSession
+
+  /// Model ids whose server-side refusal fallback (`fallbacks: "default"`) is documented.
+  static let serverSideFallbackModels: Set<String> = [
+    "claude-fable-5-2", "claude-fable-5-1", "claude-opus-5-5", "claude-opus-5",
+    "claude-sonnet-5-5",
+  ]
+
+  /// True for the ids in `serverSideFallbackModels`. Other ids (Haiku, older models, unknown
+  /// or proxy names) get no `fallbacks` field and no fallback beta header.
+  public static func supportsServerSideFallback(_ model: String) -> Bool {
+    serverSideFallbackModels.contains(model)
+  }
+
+  public init(
+    apiKey: String, model: String, effort: Effort? = ClaudeClient.defaultEffort,
+    session: URLSession = ClaudeClient.defaultSession
+  ) {
     self.apiKey = apiKey
     self.model = model
+    self.effort = effort
     self.session = session
+  }
+
+  /// The same client with another effort (`nil` sends none).
+  public func with(effort: Effort?) -> ClaudeClient {
+    ClaudeClient(apiKey: apiKey, model: model, effort: effort, session: session)
   }
 
   /// The exact request body `streamText` sends.
   static func body(
-    model: String, system: [SystemBlock], messages: [ChatMessage], schema: JSONSchema?
+    model: String, effort: Effort? = defaultEffort, system: [SystemBlock],
+    messages: [ChatMessage], schema: JSONSchema?
   ) -> Data {
-    var outputConfig: [(String, JSONValue)] = [("effort", .string(effort))]
+    var outputConfig: [(String, JSONValue)] = []
+    if let effort { outputConfig.append(("effort", .string(effort.rawValue))) }
     if let schema {
       outputConfig.append(("format", ["type": "json_schema", "schema": schema.schema]))
     }
@@ -108,17 +148,22 @@ public struct ClaudeClient: Sendable {
       if block.cached { fields.append(("cache_control", ["type": "ephemeral"])) }
       return .object(JSONObject(pairs: fields))
     }
-    let body: JSONValue = [
-      "model": .string(model),
-      "max_tokens": .int(maxTokens),
-      "stream": true,
-      "system": .array(systemBlocks),
-      "messages": .array(
-        messages.map { ["role": .string($0.role.rawValue), "content": .string($0.text)] }),
-      "output_config": .object(JSONObject(pairs: outputConfig)),
-      "fallbacks": "default",
+    var fields: [(String, JSONValue)] = [
+      ("model", .string(model)),
+      ("max_tokens", .int(maxTokens)),
+      ("stream", true),
+      ("system", .array(systemBlocks)),
+      (
+        "messages",
+        .array(
+          messages.map { ["role": .string($0.role.rawValue), "content": .string($0.text)] })
+      ),
     ]
-    return body.data
+    if !outputConfig.isEmpty {
+      fields.append(("output_config", .object(JSONObject(pairs: outputConfig))))
+    }
+    if supportsServerSideFallback(model) { fields.append(("fallbacks", "default")) }
+    return JSONValue.object(JSONObject(pairs: fields)).data
   }
 
   func makeRequest(body: Data) -> URLRequest {
@@ -128,9 +173,21 @@ public struct ClaudeClient: Sendable {
     request.setValue("text/event-stream", forHTTPHeaderField: "accept")
     request.setValue(apiKey, forHTTPHeaderField: "x-api-key")
     request.setValue(Self.apiVersion, forHTTPHeaderField: "anthropic-version")
-    request.setValue(Self.fallbackBeta, forHTTPHeaderField: "anthropic-beta")
+    if Self.supportsServerSideFallback(model) {
+      request.setValue(Self.fallbackBeta, forHTTPHeaderField: "anthropic-beta")
+    }
     request.httpBody = body
     return request
+  }
+
+  /// Opens (or keeps warm) the HTTPS connection to the API host, so the first real request
+  /// doesn't pay for DNS, TCP and TLS. Sends a bare `HEAD` with no key and no body; whatever
+  /// the server answers, and any error, is ignored. Call it when a session starts.
+  public func warmUp() async {
+    var request = URLRequest(url: Self.endpoint)
+    request.httpMethod = "HEAD"
+    request.timeoutInterval = 10
+    _ = try? await session.data(for: request)
   }
 
   /// Streams the text deltas of one response, in order.
@@ -144,7 +201,8 @@ public struct ClaudeClient: Sendable {
     -> AsyncThrowingStream<String, Error>
   {
     let request = makeRequest(
-      body: Self.body(model: model, system: system, messages: messages, schema: schema))
+      body: Self.body(
+        model: model, effort: effort, system: system, messages: messages, schema: schema))
     let apiKey = self.apiKey
     let session = self.session
     return AsyncThrowingStream { continuation in
@@ -260,7 +318,11 @@ public struct ClaudeClient: Sendable {
 }
 
 extension ClaudeClient: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
-  public var description: String { "ClaudeClient(model: \(model), apiKey: <redacted>)" }
+  public var description: String {
+    "ClaudeClient(model: \(model), effort: \(effort?.rawValue ?? "none"), apiKey: <redacted>)"
+  }
   public var debugDescription: String { description }
-  public var customMirror: Mirror { Mirror(self, children: ["model": model]) }
+  public var customMirror: Mirror {
+    Mirror(self, children: ["model": model, "effort": effort as Any])
+  }
 }

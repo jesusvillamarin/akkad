@@ -11,12 +11,19 @@ public protocol AssistantProtocol: Sendable {
   func suggest(transcript: [Segment], latestRemoteTurn: String) async -> AsyncStream<AssistResult>
   /// Why the latest `suggest` failed, or `nil`. Read after its stream finished without results.
   var lastFailure: ClaudeError? { get async }
+  /// Opens the connection the first request will use (no transcript sent; never fails).
+  func warmUp() async
+}
+
+extension AssistantProtocol {
+  /// Nothing to warm (the default).
+  public func warmUp() async {}
 }
 
 extension Assistant: AssistantProtocol {}
 
 /// Runs one live conversation: the remote lane (call audio → STT → sentences → translation →
-/// suggestions at end of turn) and the optional mic lane (the user's lines, and "say it for
+/// suggestions, asked early at pauses and at the end of each turn) and the optional mic lane (the user's lines, and "say it for
 /// me"). All decisions and all writes to `state` happen on the main actor, so a turn's token
 /// check and the write it guards are atomic; audio work (silence padding, pause detection)
 /// runs off the main actor. Nothing is written to disk.
@@ -37,6 +44,8 @@ public final class Session {
   /// Upper bound for the say-it STT to deliver its last commit after the user lets go.
   private let sayItDrainTimeout: Duration = .seconds(3)
   private static let keyNotice = "Check your Anthropic key"
+  /// On the say-it card when dictation could not start.
+  static let sayItFailedNotice = "Couldn't hear that. Try again."
   private static let busyNotice = "Assistant busy, try again"
 
   // MARK: Lifecycle
@@ -70,13 +79,29 @@ public final class Session {
   private var segmenter = SentenceSegmenter()
   /// Latest uncommitted partial of the remote lane (full text, as the provider sent it).
   private var remotePartial = ""
+  /// Why the remote speech provider stopped for good, when it said (`.failed`).
+  private var remoteFailure: String?
   private var lastPartialAt: ContinuousClock.Instant?
+  /// When the latest partial brought new text: when the words that are still pending reached
+  /// the session, the start of the per-sentence translation latency for flushed text.
+  private var lastTextAt: ContinuousClock.Instant?
   /// Sentences emitted since the last turn end; the assistant gets their text.
   private var turnUnits: [SentenceUnit] = []
   /// Latency-log id of the turn in progress (or of the turn that just ended, until new speech).
   private var turnID = UUID()
   private var turnEnded = false
   private var isSpeechEndMarked = false
+  /// Words of the turn when its `.speechEnded` was last marked at a pause. A later pause
+  /// moves the mark only when words came since (a breath or a cough is not more speech).
+  private var speechEndMarkWords = 0
+  /// The turn's word count when it ended, for the speech-end gate after the turn end.
+  private var endedTurnWords = 0
+  /// Speech resumed after the turn ended. Until then, a pause still belongs to the ended turn
+  /// (a provider often ends the turn before the 700 ms pause); after it, to the next turn.
+  private var speechResumedSinceTurnEnd = false
+  /// The speech end of a pause that belongs to the next turn, heard before that turn's first
+  /// words (a provider that commits late): marked when the turn begins.
+  private var nextTurnSpeechEnd: ContinuousClock.Instant?
   /// Set when a turn ended before the provider committed the utterance in progress. The
   /// commit that follows belongs to that ended turn and must not start a new one. Cleared
   /// when the speaker talks again.
@@ -89,6 +114,23 @@ public final class Session {
 
   private var assistToken = 0
   private var assistTask: Task<Void, Never>?
+  /// The request sent early, at a 700 ms pause, for the turn so far: its text, word count
+  /// and token. Adopted at turn end when the text hasn't changed; cancelled when new words
+  /// come first (speech alone, such as a breath, doesn't cancel it).
+  private var speculation: (text: String, words: Int, token: Int)?
+  /// Early requests sent in this turn, and the turn's word count at the last one (kept when
+  /// that request is cancelled).
+  private var speculationsInTurn = 0
+  private var lastSpeculationWords = 0
+  static let maxSpeculationsPerTurn = 3
+  /// New words since the last early request needed for another, unless the text now ends a
+  /// sentence.
+  static let minNewWordsToSpeculate = 3
+  /// The request whose results count as the turn's suggestions in the latency log: the one
+  /// sent at turn end, or the early one adopted then.
+  private var keptAssistToken: Int?
+  /// When the in-flight early request showed its first result, logged only if it is adopted.
+  private var earlyFirstResult: (token: Int, at: ContinuousClock.Instant)?
 
   // MARK: Mic lane
 
@@ -117,6 +159,22 @@ public final class Session {
   private var dictationToken = -1
   private var sayItCommitted: [String] = []
   private var sayItPartial = ""
+  /// The say-it run whose STT could not start.
+  private var failedSayItRun: Int?
+  /// Consecutive transcript runs that failed (could not start, or ended on their own without
+  /// hearing anything); at `maxTranscriptFailures` the mic lane goes off.
+  private var transcriptFailures = 0
+  private static let maxTranscriptFailures = 4
+  /// Waits out the backoff before the next transcript run, after a failure.
+  private var transcriptRetry: Task<Void, Never>?
+
+  /// Whether a transcript run is waiting out its retry backoff.
+  var isTranscriptRetryPending: Bool { transcriptRetry != nil }
+
+  /// Wait before retrying after the `failures`-th failure in a row: 0.5 s, 1 s, then 2 s.
+  static func transcriptRetryDelay(failures: Int) -> Duration {
+    .milliseconds(500) * (1 << min(max(failures - 1, 0), 2))
+  }
 
   // MARK: Init
 
@@ -182,6 +240,7 @@ public final class Session {
     resetRemoteLane()
     model = StatusModel(phase: .starting)
     observeCaptureStatus()
+    warmUp()
 
     let remoteAudio: AsyncStream<AudioChunk>
     let remoteEvents: AsyncStream<SpeechEvent>
@@ -246,6 +305,19 @@ public final class Session {
     await startMicLane(run: run)
   }
 
+  /// Gets the slow first-use work out of the way while the captures start, without waiting
+  /// for it or failing on it: the HTTPS connection for suggestions, the translation models
+  /// (both directions), and the speech model of the user's language (say-it).
+  private func warmUp() {
+    let pair = pair
+    if let assistant { Task.detached { await assistant.warmUp() } }
+    let translator = translator
+    Task.detached { await translator.warmUp(pair: pair) }
+    if mic != nil, let micSTT {
+      Task.detached { try? await micSTT.prepare(language: pair.mine) }
+    }
+  }
+
   /// Stops both lanes. Text still pending is flushed into the transcript (and translated);
   /// the transcript, suggestions and say-it card stay on screen.
   public func stop() async {
@@ -273,6 +345,9 @@ public final class Session {
     laneTasks = []
     assistTask?.cancel()
     assistTask = nil
+    speculation = nil
+    keptAssistToken = nil
+    earlyFirstResult = nil
     if isDictating {
       sayItToken &+= 1
       state.sayIt = nil
@@ -366,7 +441,8 @@ public final class Session {
     Task {
       // A newer stop or start since then owns the session: leave it alone.
       guard run == generation, model.phase == .running else { return }
-      await stop(failure: "Transcription stopped")
+      let reason = remoteFailure.map { "Transcription stopped: \($0)" }
+      await stop(failure: reason ?? "Transcription stopped")
     }
   }
 
@@ -375,13 +451,22 @@ public final class Session {
   private func resetRemoteLane() {
     segmenter = SentenceSegmenter()
     remotePartial = ""
+    remoteFailure = nil
     lastPartialAt = nil
+    lastTextAt = nil
     turnUnits = []
     turnID = UUID()
     turnEnded = false
     isSpeechEndMarked = false
+    speechEndMarkWords = 0
+    endedTurnWords = 0
+    speechResumedSinceTurnEnd = false
+    nextTurnSpeechEnd = nil
     commitBelongsToEndedTurn = false
     isQuietAfterTurnEnd = false
+    speculation = nil
+    speculationsInTurn = 0
+    lastSpeculationWords = 0
     updatePending()
   }
 
@@ -395,17 +480,22 @@ public final class Session {
       remotePartial = ""
     case .partial(let text):
       beginTurnIfNeeded()
+      if text != remotePartial { lastTextAt = now }
       remotePartial = text
       lastPartialAt = now
       emitRemote(segmenter.onPartial(text, at: now), fromCommit: false)
     case .committed(let text):
+      // Words the partials never showed reached the session only now.
+      let addsWords = Self.words(text) != Self.words(remotePartial)
       // A commit clears the pending partial (providers send no `.partial("")` after it).
       remotePartial = ""
       if !text.isEmpty {
         if !commitBelongsToEndedTurn { beginTurnIfNeeded() }
         mark(.committed, turn: turnID, at: now)
       }
-      emitRemote(segmenter.onCommitted(text), fromCommit: true)
+      emitRemote(
+        segmenter.onCommitted(text), fromCommit: true,
+        textArrivedAt: addsWords ? now : nil)
       if isQuietAfterTurnEnd, !turnUnits.isEmpty { endTurn() }
     case .turnEnded:
       endTurn()
@@ -417,26 +507,31 @@ public final class Session {
       model.isRemoteReconnecting = true
     case .reconnected:
       model.isRemoteReconnecting = false
+    case .failed(let reason):
+      remoteFailure = reason
     }
     updatePending()
+    cancelSpeculationIfTurnGrew()
   }
 
   private func handlePause(_ event: PauseEvent, speechEnd: ContinuousClock.Instant?, run: Int) {
     guard run == generation, model.phase == .running else { return }
     switch event {
     case .pause:
-      if let speechEnd {
-        mark(.speechEnded, turn: turnID, at: speechEnd)
-        isSpeechEndMarked = true
-      }
+      if let speechEnd { markSpeechEnd(speechEnd) }
       emitRemote(segmenter.onPause(), fromCommit: false)
+      speculate()
     case .turnEnd:
       endTurn()
       isQuietAfterTurnEnd = true
     case .speechResumed:
-      // New speech: whatever the provider commits next is (also) a new turn.
+      // New speech: whatever the provider commits next is (also) a new turn. An early
+      // request stays: only new words cancel it (`cancelSpeculationIfTurnGrew`).
       commitBelongsToEndedTurn = false
       isQuietAfterTurnEnd = false
+      if turnEnded { speechResumedSinceTurnEnd = true }
+      // The next pause gives the speech end; an older one is stale.
+      nextTurnSpeechEnd = nil
     }
     updatePending()
   }
@@ -445,6 +540,25 @@ public final class Session {
     guard run == generation, model.phase == .running else { return }
     emitRemote(segmenter.onTick(at: clock.now()), fromCommit: false)
     updatePending()
+    cancelSpeculationIfTurnGrew()
+  }
+
+  /// Marks the turn's speech end at a pause, so latencies start when the speech did end:
+  /// - Before speech resumes, a pause after the turn end is still the ended turn's own (the
+  ///   provider ended the turn before the 700 ms pause). After it, the pause belongs to the
+  ///   next turn and is kept until that turn's first words.
+  /// - A pause with no new words since the last mark (only a breath or a noise was heard)
+  ///   leaves the mark alone, so a sample never starts late or goes negative.
+  private func markSpeechEnd(_ speechEnd: ContinuousClock.Instant) {
+    if turnEnded, speechResumedSinceTurnEnd {
+      nextTurnSpeechEnd = speechEnd
+      return
+    }
+    let words = turnEnded ? endedTurnWords : turnWordCount
+    guard !isSpeechEndMarked || words == 0 || words > speechEndMarkWords else { return }
+    mark(.speechEnded, turn: turnID, at: speechEnd)
+    isSpeechEndMarked = true
+    speechEndMarkWords = words
   }
 
   /// New speech after a turn ended starts the next turn (for the latency log).
@@ -453,15 +567,32 @@ public final class Session {
     turnEnded = false
     turnID = UUID()
     isSpeechEndMarked = false
+    speechEndMarkWords = 0
+    speechResumedSinceTurnEnd = false
     lastPartialAt = nil
+    speculationsInTurn = 0
+    lastSpeculationWords = 0
+    if let speechEnd = nextTurnSpeechEnd {
+      mark(.speechEnded, turn: turnID, at: speechEnd)
+      isSpeechEndMarked = true
+    }
+    nextTurnSpeechEnd = nil
   }
 
   /// Adds each sentence as a remote line and translates it right away. Sentences count toward
   /// the current turn, except those of a commit that completes an already ended turn.
-  private func emitRemote(_ units: [SentenceUnit], fromCommit: Bool) {
+  /// `textArrivedAt` is when flushed text reached the session, when not with the last new
+  /// partial (`lastTextAt`).
+  private func emitRemote(
+    _ units: [SentenceUnit], fromCommit: Bool, textArrivedAt: ContinuousClock.Instant? = nil
+  ) {
     // A commit often only adds punctuation to text a pause already flushed ("?"): not a line.
     let units = units.filter { $0.text.contains { $0.isLetter || $0.isNumber } }
     guard !units.isEmpty || fromCommit else { return }
+    // Translation latency starts when a sentence's last word reached the session: for a
+    // stable sentence when its final text first appeared, for flushed text (pause, commit,
+    // turn end) with the partial or commit that brought its last new words.
+    let flushedTextAt = textArrivedAt ?? lastTextAt ?? clock.now()
     let countsTowardTurn: Bool
     if fromCommit {
       countsTowardTurn = !commitBelongsToEndedTurn
@@ -476,57 +607,155 @@ public final class Session {
         turnUnits.append(unit)
       }
       appendLine(TranscriptLine(id: unit.id, speaker: .remote, original: unit.text))
-      translate(unit, turn: turnID)
+      translate(unit, textAt: unit.completedAt ?? flushedTextAt)
     }
   }
 
-  private func translate(_ unit: SentenceUnit, turn: UUID) {
+  private func translate(_ unit: SentenceUnit, textAt: ContinuousClock.Instant) {
     let translator = translator
     let pair = pair
     Task { [weak self] in
       let translation = try? await translator.translate(
         unit.text, pair: pair, direction: .theirsToMine)
-      self?.applyTranslation(translation, to: unit.id, turn: turn)
+      self?.applyTranslation(translation, to: unit.id, textAt: textAt)
     }
   }
 
-  private func applyTranslation(_ translation: String?, to lineID: UUID, turn: UUID) {
+  /// Translation latency is measured per sentence (keyed by its line id): from when the
+  /// sentence's last word reached the session (logged as that id's `speechEnded`) to its
+  /// translation on screen. Speech end in the audio is known only at pauses, not for each
+  /// sentence, so this is the one start point every sentence has.
+  private func applyTranslation(
+    _ translation: String?, to lineID: UUID, textAt: ContinuousClock.Instant
+  ) {
     // A failed translation leaves the line untranslated; a trimmed line is ignored.
     guard let translation,
       let index = state.lines.firstIndex(where: { $0.id == lineID })
     else { return }
     state.lines[index].translation = translation
-    mark(.translated, turn: turn, at: clock.now())
+    mark(.speechEnded, turn: lineID, at: textAt)
+    mark(.translated, turn: lineID, at: clock.now())
   }
 
   /// End of turn (provider or 1.5 s of silence, whichever comes first): flush what is still
-  /// pending and ask for suggestions once, with the text of the whole turn.
+  /// pending and ask for suggestions with the text of the whole turn, unless the early
+  /// request sent at a pause already asked about exactly that text.
   private func endTurn() {
     if !remotePartial.isEmpty {
       emitRemote(segmenter.onPause(), fromCommit: false)
       commitBelongsToEndedTurn = true
     }
     guard !turnUnits.isEmpty else { return }
-    let text = turnUnits.map(\.text).joined(separator: " ")
-    let turnLineIDs = Set(turnUnits.map(\.id))
+    let text = turnText
+    let transcript = transcriptBeforeTurn()
+    endedTurnWords = turnWordCount
+    speechResumedSinceTurnEnd = false
     turnUnits = []
     turnEnded = true
     if !isSpeechEndMarked {
       mark(.speechEnded, turn: turnID, at: lastPartialAt ?? clock.now())
       isSpeechEndMarked = true
     }
+    speculationsInTurn = 0
+    lastSpeculationWords = 0
+    // The request sent at the pause already asks about this exact text: keep it, unless it
+    // failed (then ask again; a refusal is not retried).
+    if let early = speculation, early.text == text, early.token == assistToken,
+      state.assistantNotice == nil
+    {
+      speculation = nil
+      keptAssistToken = early.token
+      if let first = earlyFirstResult, first.token == early.token {
+        mark(.firstSuggestionToken, turn: turnID, at: first.at)
+      }
+      earlyFirstResult = nil
+      return
+    }
+    speculation = nil
+    requestSuggestions(
+      transcript: transcript, latestRemoteTurn: text, turn: turnID, isEarly: false)
+  }
+
+  private var turnText: String { turnUnits.map(\.text).joined(separator: " ") }
+
+  /// Words of the turn so far, including the pending (not yet emitted) text.
+  private var turnWordCount: Int {
+    turnUnits.reduce(0) { $0 + Self.words($1.text).count }
+      + Self.words(segmenter.pendingText).count
+  }
+
+  /// The words of `text` without punctuation or case, so "start" and "Start?" are the same.
+  static func words(_ text: String) -> [String] {
+    text.split(whereSeparator: \.isWhitespace)
+      .map { $0.filter { $0.isLetter || $0.isNumber }.lowercased() }
+      .filter { !$0.isEmpty }
+  }
+
+  /// Whether `text` ends with sentence-ending punctuation (closing quotes aside).
+  static func endsSentence(_ text: String) -> Bool {
+    let closers: Set<Character> = ["\"", "'", ")", "]", "”", "’", "»"]
+    let terminators: Set<Character> = [".", "?", "!", "…", "。", "？", "！"]
+    guard let last = text.last(where: { !$0.isWhitespace && !closers.contains($0) }) else {
+      return false
+    }
+    return terminators.contains(last)
+  }
+
+  /// The conversation so far, without the current turn's lines (the request names the turn
+  /// separately).
+  private func transcriptBeforeTurn() -> [Segment] {
+    let turnLineIDs = Set(turnUnits.map(\.id))
     let now = clock.now()
-    let transcript = state.lines
+    return state.lines
       .filter { !turnLineIDs.contains($0.id) }
       .map {
         Segment(id: $0.id, speaker: $0.speaker, text: $0.original, isFinal: true, startedAt: now)
       }
-    requestSuggestions(transcript: transcript, latestRemoteTurn: text, turn: turnID)
+  }
+
+  /// At a 700 ms pause, asks for suggestions for the turn so far, so they can be on screen
+  /// by the time the turn end (1.5 s of silence or the provider) is detected. After the
+  /// turn's first early request, another one needs `minNewWordsToSpeculate` new words or a
+  /// finished sentence, and a turn sends at most `maxSpeculationsPerTurn`.
+  private func speculate() {
+    guard assistant != nil, !turnUnits.isEmpty, speculation == nil,
+      speculationsInTurn < Self.maxSpeculationsPerTurn
+    else { return }
+    let text = turnText
+    let words = Self.words(text).count
+    if speculationsInTurn > 0 {
+      let newWords = words - lastSpeculationWords
+      guard newWords >= Self.minNewWordsToSpeculate || (newWords > 0 && Self.endsSentence(text))
+      else { return }
+    }
+    requestSuggestions(
+      transcript: transcriptBeforeTurn(), latestRemoteTurn: text, turn: turnID, isEarly: true)
+    speculation = (text, words, assistToken)
+    speculationsInTurn += 1
+    lastSpeculationWords = words
+  }
+
+  /// The turn has words the early request didn't ask about: it (and anything it showed)
+  /// answers an unfinished question. Called after every change to the remote text.
+  private func cancelSpeculationIfTurnGrew() {
+    guard let early = speculation, turnWordCount > early.words else { return }
+    speculation = nil
+    earlyFirstResult = nil
+    assistTask?.cancel()
+    assistTask = nil
+    assistToken &+= 1
+    if !state.suggestions.isEmpty { state.suggestions = [] }
+    if !state.terms.isEmpty { state.terms = [] }
+    if state.assistantNotice != nil { state.assistantNotice = nil }
   }
 
   // MARK: Assistant
 
-  private func requestSuggestions(transcript: [Segment], latestRemoteTurn: String, turn: UUID) {
+  /// `isEarly` marks a request sent at a pause: its first result is logged only if the turn
+  /// end adopts it.
+  private func requestSuggestions(
+    transcript: [Segment], latestRemoteTurn: String, turn: UUID, isEarly: Bool
+  ) {
     // Replies to the previous turn would answer the wrong question.
     if !state.suggestions.isEmpty { state.suggestions = [] }
     if !state.terms.isEmpty { state.terms = [] }
@@ -536,6 +765,8 @@ public final class Session {
     assistTask?.cancel()
     assistToken &+= 1
     let token = assistToken
+    keptAssistToken = isEarly ? nil : token
+    earlyFirstResult = nil
     assistTask = Task { [weak self] in
       // A newer turn may have come in before this task ran: send no request for this one.
       guard !Task.isCancelled, self?.assistToken == token else { return }
@@ -546,7 +777,7 @@ public final class Session {
         guard let self, self.assistToken == token, !Task.isCancelled else { return }
         if !hasResult {
           hasResult = true
-          self.mark(.firstSuggestionToken, turn: turn, at: self.clock.now())
+          self.firstResultArrived(token: token, turn: turn)
         }
         if self.state.suggestions != result.suggestions {
           self.state.suggestions = result.suggestions
@@ -557,6 +788,15 @@ public final class Session {
       let failure = await assistant.lastFailure
       guard let self, self.assistToken == token, !Task.isCancelled, let failure else { return }
       self.state.assistantNotice = Self.notice(for: failure)
+    }
+  }
+
+  private func firstResultArrived(token: Int, turn: UUID) {
+    let now = clock.now()
+    if keptAssistToken == token {
+      mark(.firstSuggestionToken, turn: turn, at: now)
+    } else {
+      earlyFirstResult = (token, now)
     }
   }
 
@@ -603,13 +843,19 @@ public final class Session {
       })
   }
 
+  /// The microphone capture ended (failed or was taken away): the lane is off, and its STT
+  /// run is stopped so no connection is left open without audio.
   private func micAudioEnded(run: Int) {
     guard run == generation else { return }
     isMicRunning = false
     state.isMicAvailable = false
+    micRun?.task.cancel()
+    micRun = nil
+    cancelTranscriptRetry()
   }
 
   private func stopMicLane() {
+    cancelTranscriptRetry()
     micRun?.task.cancel()
     sayItRun?.task.cancel()
     micRun = nil
@@ -625,6 +871,8 @@ public final class Session {
   /// finishes, so it delivers its last commit and ends on its own.
   private func startMicRun(_ mode: MicMode) {
     guard let micSTT, isMicRunning else { return }
+    // A newer run replaces the one a pending retry was for.
+    cancelTranscriptRetry()
     let (input, continuation) = AsyncStream.makeStream(of: AudioChunk.self)
     micSink.replace(with: continuation)?.finish()
     micRunCount += 1
@@ -637,6 +885,7 @@ public final class Session {
         for await event in events { self?.handleMic(event, run: id, mode: mode) }
       } catch {
         self?.micRunFailed(id, mode: mode)
+        return
       }
       self?.micRunEnded(id, mode: mode)
     }
@@ -647,6 +896,14 @@ public final class Session {
   private func handleMic(_ event: SpeechEvent, run: Int, mode: MicMode) {
     switch mode {
     case .transcript:
+      // The run hears the user: earlier failures are behind us. Reconnect events don't count:
+      // a run that only reconnects and then gives up is still failing.
+      switch event {
+      case .partial, .committed:
+        if run == micRun?.id { transcriptFailures = 0 }
+      case .turnEnded, .connectionLost, .reconnected, .failed:
+        break
+      }
       switch event {
       case .partial(let text):
         micPartials[run] = text
@@ -660,6 +917,8 @@ public final class Session {
         model.reconnectingMicRun = run
       case .reconnected:
         if model.reconnectingMicRun == run { model.reconnectingMicRun = nil }
+      case .failed:
+        break
       }
     case .sayIt:
       guard run == sayItRun?.id else { return }
@@ -672,7 +931,7 @@ public final class Session {
       case .connectionLost:
         if !sayItPartial.trimmed.isEmpty { sayItCommitted.append(sayItPartial.trimmed) }
         sayItPartial = ""
-      case .turnEnded, .reconnected:
+      case .turnEnded, .reconnected, .failed:
         break
       }
       let source = sayItText
@@ -684,12 +943,44 @@ public final class Session {
     }
   }
 
-  /// The mic STT could not start: the mic lane is off for the rest of the run, and a
-  /// dictation in progress ends without a card.
+  /// The mic STT could not start. A say-it run only fails its card ("Couldn't hear that"):
+  /// `endSayIt` puts the transcript run back as usual. A transcript run is retried after a
+  /// backoff; after `maxTranscriptFailures` in a row the mic lane goes off for the rest of
+  /// the session.
   private func micRunFailed(_ run: Int, mode: MicMode) {
-    guard run == micRun?.id else { return }
+    switch mode {
+    case .sayIt:
+      failedSayItRun = run
+      // Still held: say so now (if no typed say-it took the card over meanwhile).
+      if isDictating, run == sayItRun?.id, sayItToken == dictationToken {
+        state.sayIt = Self.sayItFailedCard
+      }
+    case .transcript:
+      guard run == micRun?.id, isMicRunning else { return }
+      transcriptFailed()
+    }
+  }
+
+  private func micRunEnded(_ run: Int, mode: MicMode) {
+    if mode == .transcript { appendMine(micPartials.removeValue(forKey: run) ?? "") }
+    if model.reconnectingMicRun == run { model.reconnectingMicRun = nil }
+    // A transcript run that is still the current one ended on its own (its provider gave
+    // up): that counts as a failure too. Swapped-out runs end normally.
+    if mode == .transcript, run == micRun?.id, isMicRunning { transcriptFailed() }
+  }
+
+  private func transcriptFailed() {
+    transcriptFailures += 1
+    // The failed run's audio goes nowhere until the next run starts.
+    micSink.replace(with: nil)?.finish()
+    guard transcriptFailures >= Self.maxTranscriptFailures else {
+      scheduleTranscriptRetry(
+        after: Self.transcriptRetryDelay(failures: transcriptFailures), failedRun: micRun?.id)
+      return
+    }
     isMicRunning = false
     state.isMicAvailable = false
+    micRun = nil
     micSink.replace(with: nil)?.finish()
     // Turn the microphone (and its indicator) off, unless a newer session run owns it.
     let sessionRun = generation
@@ -697,16 +988,35 @@ public final class Session {
       guard sessionRun == generation, let mic else { return }
       await mic.stop()
     }
-    if mode == .sayIt, isDictating {
-      isDictating = false
-      if sayItToken == dictationToken { state.sayIt = nil }
+  }
+
+  /// Starts a new transcript run once `delay` has passed on the session clock, so a short
+  /// network drop doesn't use up the retries in a second. Dropped if another run (say-it,
+  /// or the transcript run it restores) or a stop came first.
+  private func scheduleTranscriptRetry(after delay: Duration, failedRun: Int?) {
+    cancelTranscriptRetry()
+    let clock = clock
+    let deadline = clock.now() + delay
+    // Made here, not in the task, so no tick of the session clock is missed.
+    let ticks = clock.ticks(Lane.silenceGap)
+    let sessionRun = generation
+    transcriptRetry = Task { [weak self] in
+      for await _ in ticks where clock.now() >= deadline { break }
+      guard !Task.isCancelled, let self else { return }
+      self.transcriptRetry = nil
+      guard sessionRun == self.generation, self.isMicRunning, self.micRun?.id == failedRun
+      else { return }
+      self.startMicRun(.transcript)
     }
   }
 
-  private func micRunEnded(_ run: Int, mode: MicMode) {
-    if mode == .transcript { appendMine(micPartials.removeValue(forKey: run) ?? "") }
-    if model.reconnectingMicRun == run { model.reconnectingMicRun = nil }
+  private func cancelTranscriptRetry() {
+    transcriptRetry?.cancel()
+    transcriptRetry = nil
   }
+
+  private static let sayItFailedCard = SayItCard(
+    source: "", isWorking: false, notice: sayItFailedNotice)
 
   private func appendMine(_ text: String) {
     let text = text.trimmed
@@ -740,6 +1050,10 @@ public final class Session {
     await Self.wait(for: run.task, upTo: sayItDrainTimeout)
     run.task.cancel()
     guard token == sayItToken else { return }
+    if failedSayItRun == run.id {
+      state.sayIt = Self.sayItFailedCard
+      return
+    }
     let text = sayItText
     guard !text.isEmpty else {
       state.sayIt = nil

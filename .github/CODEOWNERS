@@ -1,1 +1,4 @@
-# Add maintainers here, e.g. * @owner
+# Code owners for Akkad.
+#
+# Intentionally empty for now. The owner line (`*` followed by the GitHub user or team) will be
+# added once the project's GitHub organization or account exists.

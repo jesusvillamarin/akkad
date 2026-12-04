@@ -1,8 +1,10 @@
+import AkkadAssist
 import AkkadCore
 import AppKit
 import SwiftUI
 
-/// API keys (Keychain only), the Claude model, the mic lane and the debug latency log.
+/// API keys (Keychain only), the Claude model and effort, the mic lane and the debug latency
+/// log.
 struct SettingsView: View {
   private static let sessionFooter =
     "Your microphone gives suggestions the context of what you said; use headphones. "
@@ -35,15 +37,7 @@ struct SettingsView: View {
           .foregroundStyle(.secondary)
       }
 
-      Section {
-        TextField(
-          "Claude model", text: $model.settings.llmModel, prompt: Text(AppModel.defaultModel))
-      } header: {
-        Text("Assistant")
-      } footer: {
-        Text("Without an Anthropic key, Akkad shows the transcript and translation only.")
-          .foregroundStyle(.secondary)
-      }
+      AssistantSection(model: model)
 
       Section {
         Toggle("Also transcribe my microphone", isOn: $model.settings.micLaneEnabled)
@@ -61,6 +55,99 @@ struct SettingsView: View {
     .formStyle(.grouped)
     .frame(width: 460)
     .fixedSize(horizontal: false, vertical: true)
+  }
+}
+
+/// The Claude model, from the models the Anthropic key can use (a text field when the list
+/// isn't available), and its effort level.
+private struct AssistantSection: View {
+  private static let footer =
+    "Low effort shows suggestions fastest; higher levels think longer before the first one "
+    + "appears. Without an Anthropic key, Akkad shows the transcript and translation only."
+
+  @Bindable var model: AppModel
+
+  var body: some View {
+    Section {
+      if model.claudeModels.isEmpty {
+        TextField(
+          "Claude model", text: $model.settings.llmModel, prompt: Text(AppModel.defaultModel))
+        if let status = statusText {
+          HStack {
+            Text(status).font(.caption).foregroundStyle(.secondary)
+            if case .failed = model.claudeModelsStatus {
+              Button("Retry") { Task { await model.loadClaudeModels(force: true) } }
+                .controlSize(.small)
+            }
+          }
+        }
+      } else {
+        Picker("Claude model", selection: $model.settings.llmModel) {
+          ForEach(model.claudeModels) { info in
+            Text(info.displayName).tag(info.id)
+          }
+          if selectedInfo == nil {
+            Text(model.settings.llmModel).tag(model.settings.llmModel)
+          }
+        }
+      }
+
+      if supportedEfforts.isEmpty {
+        LabeledContent("Effort", value: "Not available for this model")
+      } else {
+        Picker("Effort", selection: $model.settings.effort) {
+          ForEach(supportedEfforts, id: \.self) { effort in
+            Text(effort.label).tag(effort)
+          }
+        }
+      }
+    } header: {
+      Text("Assistant")
+    } footer: {
+      Text(Self.footer)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+    .task { await model.loadClaudeModels() }
+    .onChange(of: model.settings.llmModel) { _, _ in snapEffort() }
+    .onChange(of: model.claudeModels) { _, _ in snapEffort() }
+  }
+
+  private var selectedInfo: ClaudeModelInfo? {
+    model.claudeModels.first { $0.id == model.settings.llmModel }
+  }
+
+  /// All levels while the model's capabilities are unknown.
+  private var supportedEfforts: [Effort] { selectedInfo?.efforts ?? Effort.allCases }
+
+  private var statusText: String? {
+    switch model.claudeModelsStatus {
+    case .idle: model.hasKey(.anthropic) ? nil : "Add an Anthropic key to choose from a list."
+    case .loading: "Loading models…"
+    case .loaded: nil
+    case .failed(let reason): reason
+    }
+  }
+
+  /// Moves the effort to a level the selected model accepts, so the picker never shows an
+  /// unsupported choice.
+  private func snapEffort() {
+    guard let info = selectedInfo, let effort = info.effort(for: model.settings.effort),
+      effort != model.settings.effort
+    else { return }
+    model.settings.effort = effort
+  }
+}
+
+extension Effort {
+  fileprivate var label: String {
+    switch self {
+    case .low: "Low (fastest)"
+    case .medium: "Medium"
+    case .high: "High"
+    case .xhigh: "Extra high"
+    case .max: "Max (slowest)"
+    }
   }
 }
 
@@ -97,6 +184,8 @@ private struct KeyField: View {
         } else if model.hasKey(key) {
           Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
           Text("Saved. \(purpose)").foregroundStyle(.secondary)
+        } else if model.isKeyUnreadable(key) {
+          Text("Keychain is locked or unavailable. \(purpose)").foregroundStyle(.orange)
         } else {
           Text(purpose).foregroundStyle(.secondary)
         }
@@ -120,16 +209,30 @@ private struct KeyField: View {
   }
 }
 
-/// Median time from the end of the other person's speech to each later step, for the
-/// current session. Refreshes every second while visible.
+/// Latency of each step for the current session: median, 90th percentile and sample count.
+/// The transcript and suggestion rows are per turn, from the end of the other person's speech
+/// (in the call audio). The translation row is per sentence, from when the sentence's last
+/// word reached Akkad's transcript: a sentence ending mid-utterance has no speech end of its
+/// own in the audio, so every sentence is timed from the same point. Refreshes every second
+/// while visible.
 private struct LatencySummaryView: View {
   let log: LatencyLog?
-  @State private var summary: [LatencyEvent: Duration] = [:]
+  @State private var summary: [LatencyEvent: LatencyStat] = [:]
 
-  private static let rows: [(LatencyEvent, String)] = [
-    (.committed, "Transcript committed"),
-    (.translated, "Translation on screen"),
-    (.firstSuggestionToken, "First suggestion"),
+  private static let rows: [(event: LatencyEvent, label: String, help: String)] = [
+    (
+      .committed, "Transcript committed",
+      "Per turn: from the end of their speech to the speech engine's final text."
+    ),
+    (
+      .translated, "Translation, after its last word",
+      "Per sentence: from when the sentence's last word reached the transcript to its "
+        + "translation on screen. Speech recognition time is not included."
+    ),
+    (
+      .firstSuggestionToken, "First suggestion",
+      "Per turn: from the end of their speech to the first suggestion on screen."
+    ),
   ]
 
   var body: some View {
@@ -143,17 +246,30 @@ private struct LatencySummaryView: View {
       } else {
         Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 4) {
           GridRow {
-            Text("After speech ends").foregroundStyle(.secondary)
+            Text("Step").foregroundStyle(.secondary)
             Text("p50").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+            Text("p90").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
+            Text("n").foregroundStyle(.secondary).gridColumnAlignment(.trailing)
           }
-          ForEach(Self.rows, id: \.0) { event, label in
+          ForEach(Self.rows, id: \.event) { row in
+            let stat = summary[row.event]
             GridRow {
-              Text(label)
-              Text(summary[event].map(Self.format) ?? "–")
-                .monospacedDigit()
+              Text(row.label)
+              Text(stat.map { Self.format($0.p50) } ?? "–")
+              Text(stat.map { Self.format($0.p90) } ?? "–")
+              Text(stat.map { "\($0.count)" } ?? "0")
             }
+            .monospacedDigit()
+            .help(row.help)
           }
         }
+        Text(
+          "Transcript and suggestion: per turn, after their speech ends. Translation: per "
+            + "sentence, after its last word is transcribed."
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .fixedSize(horizontal: false, vertical: true)
       }
     }
     .font(.callout)

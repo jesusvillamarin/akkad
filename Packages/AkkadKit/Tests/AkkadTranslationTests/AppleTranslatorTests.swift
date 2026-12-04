@@ -63,6 +63,31 @@ private func englishToSpanishStatus() async -> LanguageAvailability.Status? {
     #expect(await AppleTranslator.status(unsupported) == .unsupported)
   }
 
+  @Test(
+    .enabled("needs the on-device English and Spanish translation models installed") {
+      guard await englishToSpanishStatus() == .installed else { return false }
+      return await AppleTranslator.status(englishSpanish) == .installed
+    },
+    .timeLimit(.minutes(1))
+  )
+  func warmUpLoadsBothDirections() async throws {
+    let translator = AppleTranslator()
+    await translator.warmUp(pair: englishSpanish)
+    #expect(await translator.loadedDirections == ["en>es", "es>en"])
+  }
+
+  @Test(
+    .enabled("needs a reachable Translation service") { await englishToSpanishStatus() != nil },
+    .timeLimit(.minutes(1))
+  )
+  func warmUpWithAMissingModelReturnsQuietly() async {
+    let unsupported = LanguagePair(
+      theirs: Locale.Language(identifier: "tlh"), mine: Locale.Language(identifier: "en"))
+    let translator = AppleTranslator()
+    await translator.warmUp(pair: unsupported)
+    #expect(await translator.loadedDirections.isEmpty)
+  }
+
   @Test func directionPicksSourceAndTarget() {
     #expect(Direction.theirsToMine.source(in: englishSpanish).minimalIdentifier == "es")
     #expect(Direction.theirsToMine.target(in: englishSpanish).minimalIdentifier == "en")

@@ -43,6 +43,50 @@ private func json(_ data: Data) throws -> [String: Any] {
     #expect(cache["type"] as? String == "ephemeral")
   }
 
+  @Test func fallbacksAreSentOnlyForModelsWithServerSideFallback() throws {
+    for model in [
+      "claude-opus-5-5", "claude-opus-5", "claude-fable-5-2", "claude-fable-5-1",
+      "claude-sonnet-5-5",
+    ] {
+      #expect(ClaudeClient.supportsServerSideFallback(model))
+      let body = try json(ClaudeClient.body(model: model, system: [], messages: [], schema: nil))
+      #expect(body["fallbacks"] as? String == "default")
+    }
+    for model in [
+      "claude-haiku-5-5", "claude-haiku-4-5", "claude-sonnet-4-6", "claude-opus-4-8", "",
+      "my-proxy-model", "claude-opus-5-5-proxy",
+    ] {
+      #expect(!ClaudeClient.supportsServerSideFallback(model))
+      let body = try json(ClaudeClient.body(model: model, system: [], messages: [], schema: nil))
+      #expect(body["fallbacks"] == nil)
+    }
+  }
+
+  @Test func effortIsSentAsChosen() throws {
+    for effort in Effort.allCases {
+      let body = try json(
+        ClaudeClient.body(
+          model: "claude-opus-5-5", effort: effort, system: [], messages: [], schema: nil))
+      let outputConfig = try #require(body["output_config"] as? [String: Any])
+      #expect(outputConfig["effort"] as? String == effort.rawValue)
+    }
+  }
+
+  @Test func noEffortLeavesTheFieldOut() throws {
+    let bare = try json(
+      ClaudeClient.body(
+        model: "claude-haiku-4-5", effort: nil, system: [], messages: [], schema: nil))
+    #expect(bare["output_config"] == nil)
+
+    let withSchema = try json(
+      AssistRequestBuilder.body(
+        model: "claude-haiku-4-5", effort: nil, pair: pair, transcript: [],
+        latestRemoteTurn: "Hola"))
+    let outputConfig = try #require(withSchema["output_config"] as? [String: Any])
+    #expect(outputConfig["effort"] == nil)
+    #expect(outputConfig["format"] != nil)
+  }
+
   @Test func formatIsAJSONSchemaWithSuggestionsAndTerms() throws {
     let body = try json(
       AssistRequestBuilder.body(

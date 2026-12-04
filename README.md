@@ -12,42 +12,42 @@ shows the translated sentence to read aloud.
 ## Requirements
 
 - macOS 26 or newer
-- Xcode with Swift 6.2 or newer (to build from source)
+- Xcode with Swift 6.2 or newer, and [Homebrew](https://brew.sh) (the bootstrap script installs
+  XcodeGen with it)
 - Optional API keys (bring your own): [ElevenLabs](https://elevenlabs.io) for cloud speech
-  recognition, [Anthropic](https://www.anthropic.com) for reply suggestions. An on-device mode
-  works without any key, minus suggestions.
+  recognition, [Anthropic](https://www.anthropic.com) for reply suggestions and for translation
+  when a language pack isn't downloaded. The On-device engine works without any key, minus
+  suggestions.
 
 ## Build from source
 
 ```sh
 git clone <your fork or this repository>
 cd akkad
-cp Config/Local.xcconfig.example Config/Local.xcconfig   # then set your DEVELOPMENT_TEAM
+cp Config/Local.xcconfig.example Config/Local.xcconfig   # then set DEVELOPMENT_TEAM in it
 scripts/bootstrap.sh                          # installs XcodeGen if needed, generates Akkad.xcodeproj
-swift test --package-path Packages/AkkadKit   # run the unit tests
 open Akkad.xcodeproj                          # build and run the Akkad scheme
 ```
 
-Or build from the command line:
-
-```sh
-xcodebuild -project Akkad.xcodeproj -scheme Akkad -configuration Debug build
-```
-
-`Akkad.xcodeproj` is generated from `project.yml`; run `scripts/bootstrap.sh` again after
-pulling changes to it. Signing with your own team keeps the macOS permissions granted between
-builds; without a team, set `CODE_SIGN_IDENTITY = -` in `Config/Local.xcconfig` instead and
-grant the permissions again after each build.
+Set `DEVELOPMENT_TEAM` (a free personal team works) so every build is signed the same way:
+macOS then keeps Akkad's permissions and Keychain access between builds. Without a team, set
+`CODE_SIGN_IDENTITY = -` instead and expect to grant them again after each build.
+`Akkad.xcodeproj` is generated from `project.yml`; run `scripts/bootstrap.sh` again after it
+changes. Run the unit tests with `swift test --package-path Packages/AkkadKit`.
 
 ### First run
 
-1. Click the Akkad icon in the menu bar, open **Settings…** and paste your ElevenLabs key
-   (Cloud engine) and, for reply suggestions, your Anthropic key. Keys go to the Keychain.
-2. In the menu, pick the languages and the call app (Google Chrome for Meet), then **Start**.
-   The first time, macOS may ask to download the language pack for on-device translation.
-3. Allow **System Audio Recording** when macOS asks (System Settings › Privacy & Security ›
-   Screen & System Audio Recording), and the microphone if you keep "Also transcribe my
-   microphone" on. Use headphones.
+1. Click the Akkad icon in the menu bar and open **Settings…**. Paste your ElevenLabs key (for
+   the Cloud engine) and your Anthropic key (for suggestions). Keys are stored in the macOS
+   Keychain.
+2. In the menu, pick the languages, the call app (Google Chrome for Meet) and the engine, then
+   **Start**. The first time, macOS asks to download the language packs for on-device
+   translation. If you decline, Claude translates instead (this needs the Anthropic key), and
+   the panel's status bar says "Claude" rather than "On-device".
+3. When macOS asks, allow **System Audio Recording** (System Settings › Privacy & Security ›
+   Screen & System Audio Recording, under System Audio Recording Only) and the **Microphone**
+   (unless you turn off "Also transcribe my microphone"). Akkad needs no other permission. Use
+   headphones.
 
 The logic lives in the `AkkadKit` Swift package; the app in `App/` is a thin SwiftUI shell.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and
@@ -56,8 +56,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow and
 ## Privacy
 
 There is no Akkad server and no telemetry. Your API keys stay in the macOS Keychain. Audio
-leaves your Mac only to the speech provider you choose, and text only to the translation or
-language-model provider you choose. Nothing is saved to disk by default. The details are in
+leaves your Mac only with the Cloud engine, to ElevenLabs, and text only to Anthropic, with
+your own key. No audio and no transcripts are saved. The details are in
 [PRIVACY.md](PRIVACY.md).
 
 ## Roadmap

@@ -43,11 +43,17 @@ public struct SayItCard: Sendable, Equatable {
   public var translation: String?
   /// True while dictating or translating.
   public var isWorking: Bool
+  /// Why there is nothing to read aloud, when dictation itself failed (for example the
+  /// speech service could not start: "Couldn't hear that. Try again.").
+  public var notice: String?
 
-  public init(source: String, translation: String? = nil, isWorking: Bool) {
+  public init(
+    source: String, translation: String? = nil, isWorking: Bool, notice: String? = nil
+  ) {
     self.source = source
     self.translation = translation
     self.isWorking = isWorking
+    self.notice = notice
   }
 }
 

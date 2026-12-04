@@ -13,6 +13,9 @@ public enum SpeechEvent: Sendable, Equatable {
   case connectionLost
   /// A remote provider reconnected after `connectionLost`.
   case reconnected
+  /// The provider stopped for good; the stream ends right after. `reason` is short text for
+  /// the status line (a server error type, for example). It never contains a key.
+  case failed(String)
 }
 
 /// Turns a stream of mono PCM chunks into speech events.
@@ -22,4 +25,13 @@ public protocol SpeechToTextProvider: Sendable {
   /// consumer (dropping the returned stream) stops the provider.
   func start(language: Locale.Language, audio: AsyncStream<AudioChunk>) async throws
     -> AsyncStream<SpeechEvent>
+  /// Gets ready to `start` in `language` soon: downloads or loads what the first `start`
+  /// would otherwise wait for (an on-device model). Sessions call it at start, without waiting,
+  /// for the languages they will need later (say-it).
+  func prepare(language: Locale.Language) async throws
+}
+
+extension SpeechToTextProvider {
+  /// Nothing to prepare (the default, for providers that only open a connection).
+  public func prepare(language: Locale.Language) async throws {}
 }

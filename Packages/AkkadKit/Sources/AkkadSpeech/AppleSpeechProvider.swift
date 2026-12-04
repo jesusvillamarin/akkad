@@ -28,11 +28,40 @@ public final class AppleSpeechProvider: SpeechToTextProvider, Sendable {
   }
 
   /// True when the model for `language` is already installed (no download needed).
-  static func isInstalled(_ language: Locale.Language) async -> Bool {
+  public static func isInstalled(_ language: Locale.Language) async -> Bool {
     guard SpeechTranscriber.isAvailable, let locale = await resolveLocale(language) else {
       return false
     }
     return await AssetInventory.status(forModules: [makeTranscriber(locale)]) == .installed
+  }
+
+  /// Reserves the locale and downloads its model if needed, so a later `start` in `language`
+  /// doesn't download mid-press. Call at session start for every language the session may
+  /// use (the user's, for say-it). Throws `unavailable` / `unsupportedLanguage`, or the
+  /// download's error.
+  public static func prepare(_ language: Locale.Language) async throws {
+    guard SpeechTranscriber.isAvailable else { throw AppleSpeechError.unavailable }
+    guard let locale = await resolveLocale(language) else {
+      throw AppleSpeechError.unsupportedLanguage(language.maximalIdentifier)
+    }
+    try await install(locale)
+  }
+
+  public func prepare(language: Locale.Language) async throws {
+    try await Self.prepare(language)
+  }
+
+  /// Using a locale's assets needs one of the app's locale reservations. The install request
+  /// reserves automatically, but returns nil (no reservation) when the model is already on the
+  /// Mac, e.g. installed by another app. Failure to reserve surfaces later, in the analyzer.
+  private static func install(_ locale: Locale) async throws {
+    _ = try? await AssetInventory.reserve(locale: locale)
+    // First use of a language downloads its model; nil request means already installed.
+    if let request = try await AssetInventory.assetInstallationRequest(
+      supporting: [makeTranscriber(locale)])
+    {
+      try await request.downloadAndInstall()
+    }
   }
 
   public func start(language: Locale.Language, audio: AsyncStream<AudioChunk>) async throws
@@ -43,15 +72,8 @@ public final class AppleSpeechProvider: SpeechToTextProvider, Sendable {
       throw AppleSpeechError.unsupportedLanguage(language.maximalIdentifier)
     }
     let transcriber = Self.makeTranscriber(locale)
-
-    // Using a locale's assets needs one of the app's locale reservations. The install request
-    // reserves automatically, but returns nil (no reservation) when the model is already on
-    // the Mac, e.g. installed by another app. Failure here surfaces below or in the analyzer.
-    _ = try? await AssetInventory.reserve(locale: locale)
-    // First use of a language downloads its model; nil request means already installed.
-    if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-      try await request.downloadAndInstall()
-    }
+    // A no-op when `prepare` already installed it.
+    try await Self.install(locale)
 
     guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber])
     else {
@@ -81,7 +103,7 @@ public final class AppleSpeechProvider: SpeechToTextProvider, Sendable {
           }
         }
       } catch {
-        // SpeechEvent has no error case; ending the stream tells the session the lane stopped.
+        eventsContinuation.yield(.failed("on-device speech: \(error.localizedDescription)"))
       }
       eventsContinuation.finish()
     }

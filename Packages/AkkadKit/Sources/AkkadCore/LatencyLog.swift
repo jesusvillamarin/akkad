@@ -8,22 +8,44 @@ public enum LatencyEvent: String, Sendable, Hashable, CaseIterable {
   case firstSuggestionToken
 }
 
-/// In-memory per-turn latency marks. Nothing is written to disk here; the caller decides whether
-/// to persist a debug log.
+/// The distribution of one step's latency: median, 90th percentile and sample count.
+public struct LatencyStat: Sendable, Equatable {
+  public var p50: Duration
+  public var p90: Duration
+  public var count: Int
+
+  public init(p50: Duration, p90: Duration, count: Int) {
+    self.p50 = p50
+    self.p90 = p90
+    self.count = count
+  }
+}
+
+/// In-memory latency marks, grouped by an id. Nothing is written to disk here; the caller
+/// decides whether to persist a debug log.
+///
+/// The id is whatever one measurement belongs to: the session marks `committed` and
+/// `firstSuggestionToken` per turn, from the end of speech in the audio, and `translated` per
+/// sentence, each with its own `speechEnded`: when the sentence's last word reached the
+/// transcript. So each event's samples count what it measures.
 public actor LatencyLog {
   private var marks: [UUID: [LatencyEvent: ContinuousClock.Instant]] = [:]
 
   public init() {}
 
-  /// Records `event` for `turn`. Marking the same event twice keeps the latest instant.
+  /// Records `event` for `turn` (any measurement id). Marking the same event twice keeps the
+  /// latest instant.
   public func mark(_ event: LatencyEvent, turn: UUID, at instant: ContinuousClock.Instant) {
     marks[turn, default: [:]][event] = instant
   }
 
-  /// Median (p50) time from `speechEnded` to each other event, keyed by the later event.
-  /// Turns without a `speechEnded` mark are ignored. With an even sample count the median is the
-  /// mean of the two middle values.
-  public func summary() -> [LatencyEvent: Duration] {
+  /// Time from `speechEnded` to each other event, keyed by the later event. Ids without a
+  /// `speechEnded` mark are ignored.
+  ///
+  /// - p50 is the median; with an even sample count, the mean of the two middle values.
+  /// - p90 is the nearest-rank percentile: the `ceil(0.9 × count)`-th smallest sample (with
+  ///   fewer than 10 samples, that is the largest).
+  public func summary() -> [LatencyEvent: LatencyStat] {
     var samples: [LatencyEvent: [Duration]] = [:]
     for events in marks.values {
       guard let start = events[.speechEnded] else { continue }
@@ -31,15 +53,16 @@ public actor LatencyLog {
         samples[event, default: []].append(start.duration(to: instant))
       }
     }
-    return samples.mapValues(Self.median)
+    return samples.mapValues(Self.stat)
   }
 
-  private static func median(_ values: [Duration]) -> Duration {
+  private static func stat(_ values: [Duration]) -> LatencyStat {
     let sorted = values.sorted()
     let middle = sorted.count / 2
-    if sorted.count.isMultiple(of: 2) {
-      return (sorted[middle - 1] + sorted[middle]) / 2
-    }
-    return sorted[middle]
+    let median =
+      sorted.count.isMultiple(of: 2) ? (sorted[middle - 1] + sorted[middle]) / 2 : sorted[middle]
+    // ceil(0.9 × count) in integers, so no rounding error picks the wrong rank.
+    let rank = (sorted.count * 9 + 9) / 10
+    return LatencyStat(p50: median, p90: sorted[rank - 1], count: sorted.count)
   }
 }

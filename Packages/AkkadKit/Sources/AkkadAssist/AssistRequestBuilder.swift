@@ -147,10 +147,11 @@ public enum AssistRequestBuilder {
 
   /// The exact body `Assistant` sends.
   public static func body(
-    model: String, pair: LanguagePair, transcript: [Segment], latestRemoteTurn: String
+    model: String, effort: Effort? = ClaudeClient.defaultEffort, pair: LanguagePair,
+    transcript: [Segment], latestRemoteTurn: String
   ) -> Data {
     ClaudeClient.body(
-      model: model, system: system,
+      model: model, effort: effort, system: system,
       messages: messages(pair: pair, transcript: transcript, latestRemoteTurn: latestRemoteTurn),
       schema: schema)
   }

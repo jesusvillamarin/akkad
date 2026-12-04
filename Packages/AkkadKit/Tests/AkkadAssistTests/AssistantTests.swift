@@ -116,11 +116,15 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     var results = await assistant.suggest(transcript: [], latestRemoteTurn: "¿Quedamos?")
       .makeAsyncIterator()
 
+    // The reply's text shows before its translation has streamed.
     stub.continuation.yield(String(first.dropLast(3)))
+    let early = await results.next()
+    #expect(early?.suggestions == [ReplySuggestion(text: "¡Claro que sí!", translation: "")])
+    #expect(early?.terms.isEmpty == true)
     stub.continuation.yield(String(first.suffix(3)))
     let one = await results.next()
-    #expect(one?.suggestions.map(\.text) == ["¡Claro que sí!"])
-    #expect(one?.terms.isEmpty == true)
+    #expect(
+      one?.suggestions == [ReplySuggestion(text: "¡Claro que sí!", translation: "Of course!")])
 
     stub.continuation.yield(second)
     #expect(await results.next()?.suggestions.count == 2)

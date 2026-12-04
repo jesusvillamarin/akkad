@@ -24,6 +24,30 @@ final class AppModel {
     case keepTranscript
   }
 
+  /// Which translator a session uses. Shown in the panel's status bar, so a slower cloud
+  /// fallback is never silent.
+  enum TranslationBackend {
+    /// Apple's on-device models, for both directions of the pair.
+    case onDevice
+    /// Claude, because the pair isn't installed for on-device translation.
+    case claude
+
+    /// One quiet word for the status bar.
+    var label: String {
+      switch self {
+      case .onDevice: "On-device"
+      case .claude: "Claude"
+      }
+    }
+
+    var help: String {
+      switch self {
+      case .onDevice: "Translated on this Mac"
+      case .claude: "Translated by Claude: the language pack isn't downloaded for both directions"
+      }
+    }
+  }
+
   static let defaultSettings = AppSettings(
     languagePair: LanguagePair(
       theirs: Locale.Language(identifier: "en"), mine: Locale.Language(identifier: "es")),
@@ -34,6 +58,8 @@ final class AppModel {
   /// one macOS accepts is used. The default may move off ⌥Space once the founder's probe shows
   /// whether macOS 26 still registers Option-only hot keys.
   static let sayItHotkeys: [KeyCombo] = [.optionSpace, .controlShiftSpace]
+  /// The Keychain service the API keys are stored under (`KeychainStore`'s default).
+  nonisolated private static let keychainService = "dev.akkad.keys"
   private static let settingsDefaultsKey = "settings"
   private static let muteTipShownKey = "sayItMuteTipShown"
 
@@ -45,6 +71,8 @@ final class AppModel {
   /// The settings the panel's transcript belongs to (the running or last session), so the
   /// status bar doesn't follow picker changes made in the menu meanwhile.
   private(set) var sessionSettings: AppSettings?
+  /// The translator of the running or last session.
+  private(set) var sessionTranslation: TranslationBackend?
   /// True while `start` is building providers (keeps a second click from starting twice).
   private(set) var isStarting = false
   /// True until the released session's `stop()` returns. No new session starts meanwhile, so
@@ -59,6 +87,8 @@ final class AppModel {
   var settingsNotice: String?
   /// Which keys are in the Keychain. Never their values.
   private(set) var storedKeys: Set<SecretKey> = []
+  /// Keys the Keychain couldn't be asked about (locked or unavailable), which may be stored.
+  private(set) var unreadableKeys: Set<SecretKey> = []
   /// The current session's latency log, when the debug toggle was on at start.
   private(set) var latencyLog: LatencyLog?
   /// The say-it hotkey registered for the current session, if any.
@@ -71,6 +101,17 @@ final class AppModel {
   private(set) var isTypingSayIt = false
   /// The one-time "mute the call while you dictate" tip.
   private(set) var showsMuteTip = false
+  /// The Claude models the Anthropic key can use, newest first, for the Settings pickers.
+  private(set) var claudeModels: [ClaudeModelInfo] = []
+  /// Where loading `claudeModels` stands.
+  private(set) var claudeModelsStatus: ModelsStatus = .idle
+
+  enum ModelsStatus: Equatable {
+    case idle
+    case loading
+    case loaded
+    case failed(String)
+  }
 
   /// True while a `Session` object is held, including one that stopped by itself (error).
   private var hasSession = false
@@ -91,7 +132,10 @@ final class AppModel {
   /// Releases the dictation in progress if its release never arrives.
   @ObservationIgnored private var dictationWatchdog: Task<Void, Never>?
 
-  init(keychain: SecretStore = KeychainStore(), defaults: UserDefaults = .standard) {
+  init(
+    keychain: SecretStore = KeychainStore(service: keychainService),
+    defaults: UserDefaults = .standard
+  ) {
     self.keychain = keychain
     self.defaults = defaults
     settings = Self.loadSettings(from: defaults)
@@ -109,7 +153,15 @@ final class AppModel {
       setupMessage = "Pick two different languages."
       return false
     }
-    if settings.engine == .cloud, readKey(.elevenLabs) == nil {
+    if settings.engine == .cloud {
+      refreshStoredKeys()
+      if unreadableKeys.contains(.elevenLabs) {
+        // A locked Keychain is not a missing key: don't ask for one.
+        setupMessage = Self.keychainUnavailableMessage
+        return false
+      }
+    }
+    if settings.engine == .cloud, !storedKeys.contains(.elevenLabs) {
       setupMessage = "The cloud engine needs an ElevenLabs key."
       showSettings(
         notice: "Add your ElevenLabs key to use the cloud engine, or switch the engine to "
@@ -119,9 +171,31 @@ final class AppModel {
     return true
   }
 
-  /// Availability of on-device translation for the selected pair (both directions).
-  func translationStatus() async -> LanguageAvailability.Status {
-    await AppleTranslator.status(settings.languagePair)
+  /// The translation directions of the selected pair whose on-device model macOS can download
+  /// but hasn't yet, theirs→mine first. Both directions count: the transcript translates
+  /// theirs→mine and the say-it card mine→theirs, and on-device translation is used only when
+  /// both are installed. Empty when both are installed, or when either direction is
+  /// unsupported (a download wouldn't make the pair usable; `start` then uses Claude or
+  /// explains).
+  func languagePacksToDownload() async -> [Direction] {
+    let pair = settings.languagePair
+    var missing: [Direction] = []
+    for direction in [Direction.theirsToMine, .mineToTheirs] {
+      switch await Self.availability(direction, in: pair) {
+      case .installed: break
+      case .supported: missing.append(direction)
+      case .unsupported: return []
+      @unknown default: return []
+      }
+    }
+    return missing
+  }
+
+  private nonisolated static func availability(_ direction: Direction, in pair: LanguagePair)
+    async -> LanguageAvailability.Status
+  {
+    await LanguageAvailability().status(
+      from: direction.source(in: pair), to: direction.target(in: pair))
   }
 
   /// A session is listening (or starting): what the menu icon, the menu and the panel's
@@ -160,7 +234,14 @@ final class AppModel {
     let speech: SpeechToTextProvider
     switch current.engine {
     case .cloud:
-      guard let key = readKey(.elevenLabs) else { return }  // preflight opened Settings
+      // `preflight` only checked that the key exists; reading it can still fail, for example
+      // when Keychain access is denied.
+      guard let key = readKey(.elevenLabs) else {
+        setupMessage =
+          "Couldn't read your ElevenLabs key from the Keychain. Allow access when macOS asks, "
+          + "or paste the key again in Settings."
+        return
+      }
       speech = ElevenLabsRealtimeProvider(apiKey: key)
     case .onDevice:
       let supported = await AppleSpeechProvider.isSupported(pair.theirs)
@@ -174,17 +255,27 @@ final class AppModel {
       speech = AppleSpeechProvider()
     }
 
-    let model = current.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
-    let client = anthropicKey.map {
-      ClaudeClient(apiKey: $0, model: model.isEmpty ? Self.defaultModel : model)
-    }
+    let trimmedModel = current.llmModel.trimmingCharacters(in: .whitespacesAndNewlines)
+    let model = trimmedModel.isEmpty ? Self.defaultModel : trimmedModel
+    // The chosen effort, moved to a level the model accepts when its capabilities are known
+    // (`nil` for a model without effort). Translation always asks for the lowest level: it
+    // only runs when a language pack is missing, and must keep up with the speech.
+    let info = claudeModels.first { $0.id == model }
+    let effort = info.map { $0.effort(for: current.effort) } ?? current.effort
+    let translationEffort = info.map { $0.effort(for: .low) } ?? .low
+    let client = anthropicKey.map { ClaudeClient(apiKey: $0, model: model, effort: effort) }
     let translationStatus = await AppleTranslator.status(pair)
     guard generation == startGeneration else { return }
     let translator: Translator
+    let backend: TranslationBackend
     if translationStatus == .installed {
       translator = AppleTranslator()
+      backend = .onDevice
     } else if let client {
-      translator = ClaudeTranslator(client: client)
+      // The pair isn't installed for both directions (a download was declined, or only one
+      // direction is in). The status bar says "Claude", so the slower path is visible.
+      translator = ClaudeTranslator(client: client.with(effort: translationEffort))
+      backend = .claude
     } else {
       setupMessage =
         "Translation between \(pair.theirs.setupName) and \(pair.mine.setupName) isn't "
@@ -214,6 +305,7 @@ final class AppModel {
 
     state = sessionState
     sessionSettings = current
+    sessionTranslation = backend
     session = newSession
     hasSession = true
     stoppedError = nil
@@ -495,6 +587,13 @@ final class AppModel {
 
   func hasKey(_ key: SecretKey) -> Bool { storedKeys.contains(key) }
 
+  /// True when the Keychain couldn't say whether `key` is stored (locked or unavailable).
+  func isKeyUnreadable(_ key: SecretKey) -> Bool { unreadableKeys.contains(key) }
+
+  static let keychainUnavailableMessage =
+    "Keychain is locked or unavailable, so Akkad can't read your ElevenLabs key. Unlock the "
+    + "Keychain and try again."
+
   /// Saves a pasted key. Empty input is ignored (use `removeKey` to delete). Returns false
   /// when the Keychain refused it.
   @discardableResult
@@ -508,12 +607,46 @@ final class AppModel {
     }
     refreshStoredKeys()
     if key == .elevenLabs { settingsNotice = nil }
+    if key == .anthropic { Task { await loadClaudeModels(force: true) } }
     return true
   }
 
   func removeKey(_ key: SecretKey) {
     try? keychain.set(nil, for: key)
     refreshStoredKeys()
+    if key == .anthropic {
+      claudeModels = []
+      claudeModelsStatus = .idle
+    }
+  }
+
+  /// Fetches the models the Anthropic key can use. Keeps an earlier list unless `force`.
+  func loadClaudeModels(force: Bool = false) async {
+    guard claudeModelsStatus != .loading else { return }
+    guard force || claudeModels.isEmpty else { return }
+    guard let key = readKey(.anthropic) else {
+      claudeModels = []
+      claudeModelsStatus = .idle
+      return
+    }
+    claudeModelsStatus = .loading
+    do {
+      claudeModels = try await ClaudeModels.list(apiKey: key)
+      claudeModelsStatus = .loaded
+    } catch {
+      claudeModelsStatus = .failed(Self.modelsFailure(error))
+    }
+  }
+
+  private static func modelsFailure(_ error: Error) -> String {
+    switch error as? ClaudeError {
+    case .http(status: 401, _, _), .http(status: 403, _, _):
+      "The Anthropic key was rejected."
+    case .network:
+      "Couldn't reach Anthropic."
+    default:
+      "Couldn't load the model list."
+    }
   }
 
   private func readKey(_ key: SecretKey) -> String? {
@@ -523,7 +656,27 @@ final class AppModel {
   }
 
   private func refreshStoredKeys() {
-    storedKeys = Set([SecretKey.elevenLabs, .anthropic].filter { readKey($0) != nil })
+    let keys = [SecretKey.elevenLabs, .anthropic]
+    let presence = keys.map { ($0, keyPresence($0)) }
+    storedKeys = Set(presence.filter { $0.1 == .present }.map(\.0))
+    unreadableKeys = Set(presence.filter { $0.1 == .unavailable }.map(\.0))
+  }
+
+  /// Whether a key is stored, without reading its value.
+  ///
+  /// Reading a value (`SecretStore.get`) makes macOS ask for Keychain access again after every
+  /// rebuild that isn't signed with a stable team, and this runs at every launch, save and
+  /// Start. `KeychainStore.presence(of:)` asks for the item's attributes only, which doesn't
+  /// prompt. Only "item not found" counts as missing; a locked Keychain is `.unavailable`.
+  /// Another `SecretStore` (tests) falls back to reading the value.
+  private func keyPresence(_ key: SecretKey) -> SecretPresence {
+    if let store = keychain as? KeychainStore { return store.presence(of: key) }
+    do {
+      let value = try keychain.get(key)?.trimmingCharacters(in: .whitespacesAndNewlines)
+      return (value ?? "").isEmpty ? .missing : .present
+    } catch {
+      return .unavailable
+    }
   }
 
   // MARK: Settings persistence

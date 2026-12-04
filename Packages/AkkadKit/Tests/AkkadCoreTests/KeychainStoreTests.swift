@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import Testing
 
 @testable import AkkadCore
@@ -70,5 +71,25 @@ struct KeychainStoreTests {
     }
     try a.set("in-a", for: .anthropic)
     #expect(try b.get(.anthropic) == nil)
+  }
+
+  @Test func presenceOfAStoredAndAMissingKey() throws {
+    let store = makeStore()
+    defer { try? store.set(nil, for: .anthropic) }
+    try store.set("sk-ant-secret", for: .anthropic)
+    #expect(store.presence(of: .anthropic) == .present)
+    #expect(store.presence(of: .elevenLabs) == .missing)
+  }
+}
+
+/// Runs everywhere (no keychain needed): how a Keychain status reads as a key's presence.
+struct SecretPresenceTests {
+  @Test func onlyItemNotFoundMeansMissing() {
+    #expect(SecretPresence(status: errSecSuccess) == .present)
+    #expect(SecretPresence(status: errSecItemNotFound) == .missing)
+    // A locked Keychain, or one Akkad may not ask right now, is not a missing key.
+    #expect(SecretPresence(status: errSecInteractionNotAllowed) == .unavailable)
+    #expect(SecretPresence(status: errSecAuthFailed) == .unavailable)
+    #expect(SecretPresence(status: errSecNotAvailable) == .unavailable)
   }
 }

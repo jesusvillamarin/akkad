@@ -138,12 +138,33 @@ private final class FakeSTT: SpeechToTextProvider {
   private let starts = Mutex(0)
   /// When closed, `start` (a slow connect) waits until `openGate()`.
   private let isGateOpen: Mutex<Bool>
+  private let prepared = Mutex<[Locale.Language]>([])
+  /// `prepare` never returns (a slow model download) when true, and throws when false.
+  private let preparesForever: Bool?
 
-  init(commitsWhenAudioEnds: Bool = false, failingStarts: Set<Int> = [], gated: Bool = false) {
+  init(
+    commitsWhenAudioEnds: Bool = false, failingStarts: Set<Int> = [], gated: Bool = false,
+    preparesForever: Bool? = nil
+  ) {
     self.commitsWhenAudioEnds = commitsWhenAudioEnds
     self.failingStarts = failingStarts
+    self.preparesForever = preparesForever
     isGateOpen = Mutex(!gated)
   }
+
+  func prepare(language: Locale.Language) async throws {
+    prepared.withLock { $0.append(language) }
+    switch preparesForever {
+    case true?:
+      while true { try await Task.sleep(for: .seconds(60)) }
+    case false?:
+      throw FakeError.failed
+    case nil:
+      return
+    }
+  }
+
+  var preparedLanguages: [Locale.Language] { prepared.withLock { $0 } }
 
   func openGate() { isGateOpen.withLock { $0 = true } }
 
@@ -208,6 +229,15 @@ private final class FakeSTT: SpeechToTextProvider {
 private final class FakeTranslator: Translator {
   private let gates = Mutex<[String: (AsyncStream<Void>, AsyncStream<Void>.Continuation)]>([:])
   private let failing: Set<String>
+  private let warmed = Mutex<[LanguagePair]>([])
+
+  /// Records the pair, then never returns (a slow model load must not hold up `start`).
+  func warmUp(pair: LanguagePair) async {
+    warmed.withLock { $0.append(pair) }
+    while !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
+  }
+
+  var warmedPairs: [LanguagePair] { warmed.withLock { $0 } }
 
   init(failing: Set<String> = []) {
     self.failing = failing
@@ -244,17 +274,33 @@ private final class FakeAssistant: AssistantProtocol {
 
   private let calls = Mutex<[Call]>([])
   private let failure = Mutex<ClaudeError?>(nil)
+  private let terminated = Mutex<Set<Int>>([])
+  private let warmUps = Mutex(0)
 
   func suggest(transcript: [Segment], latestRemoteTurn: String) async -> AsyncStream<AssistResult> {
     let (stream, continuation) = AsyncStream.makeStream(
       of: AssistResult.self, bufferingPolicy: .bufferingNewest(1))
-    calls.withLock {
-      $0.append(
+    let index = calls.withLock { calls in
+      calls.append(
         Call(
           transcript: transcript, latestRemoteTurn: latestRemoteTurn, continuation: continuation))
+      return calls.count - 1
+    }
+    continuation.onTermination = { [weak self] _ in
+      self?.terminated.withLock { _ = $0.insert(index) }
     }
     return stream
   }
+
+  /// Records the call, then never returns (a slow network must not hold up `start`).
+  func warmUp() async {
+    warmUps.withLock { $0 += 1 }
+    while !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
+  }
+
+  var warmUpCount: Int { warmUps.withLock { $0 } }
+  /// Whether the session stopped reading (cancelled) or the test finished this call's stream.
+  func isTerminated(call: Int) -> Bool { terminated.withLock { $0.contains(call) } }
 
   var lastFailure: ClaudeError? {
     get async { failure.withLock { $0 } }
@@ -340,6 +386,18 @@ private struct Harness {
   }
 
   var remoteLines: [String] { state.lines.filter { $0.speaker == .remote }.map(\.original) }
+
+  /// Waits for the mic lane's pending transcript retry, checks it doesn't start 100 ms before
+  /// `delay`, then moves the clock to `delay` and waits for the retry's start.
+  func passRetryBackoff(_ delay: Duration) async -> Bool {
+    guard await eventually({ session.isTranscriptRetryPending }) else { return false }
+    let starts = micSTT.startCount
+    clock.advance(by: delay - .milliseconds(100))
+    await settle()
+    guard micSTT.startCount == starts else { return false }
+    clock.advance(by: .milliseconds(100))
+    return await eventually { micSTT.startCount == starts + 1 }
+  }
 }
 
 @MainActor
@@ -439,12 +497,16 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
 
     // The capture goes quiet; padding feeds the detector: pause at 700 ms, turn end at 1.5 s.
+    // The pause already asks for suggestions (early); the turn end, with no new text, keeps
+    // that request.
     await h.beQuiet(steps: 7)
     #expect(await eventually { h.remoteLines == ["Where do we start"] })
-    #expect(assistant.callCount == 0)
-    await h.beQuiet(steps: 8)
     #expect(await eventually { assistant.callCount == 1 })
     #expect(assistant.turnText(call: 0) == "Where do we start")
+    await h.beQuiet(steps: 8)
+    await settle()
+    #expect(assistant.callCount == 1)
+    #expect(!assistant.isTerminated(call: 0))
 
     // The provider's late commit (punctuated, a word longer) and turn end belong to the
     // turn that already ended: the extra word is shown, but no second suggestion request.
@@ -561,10 +623,29 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(abs(padding - elapsed) <= elapsed * 0.1)
   }
 
-  @Test func micSTTFailureTurnsTheMicLaneOff() async throws {
+  @Test func oneMicSTTFailureIsRetriedAfterABackoff() async throws {
     let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0]))
     try await h.session.start()
+    // Not at once: a short network drop must not use up the retries in a second.
+    #expect(await h.passRetryBackoff(.milliseconds(500)))
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    #expect(h.micSTT.startCount == 2)
+    #expect(h.state.isMicAvailable)
+    h.micSTT.send(.committed("Hello"), run: 0)
+    #expect(await eventually { h.state.lines.last?.original == "Hello" })
+    #expect(h.mic.stopCount == 0)
+  }
+
+  @Test func repeatedMicSTTFailuresTurnTheMicLaneOff() async throws {
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0, 1, 2, 3]))
+    try await h.session.start()
+    // Retried after 0.5 s, 1 s and 2 s; the fourth failure in a row turns the lane off.
+    #expect(await h.passRetryBackoff(.milliseconds(500)))
+    #expect(await h.passRetryBackoff(.seconds(1)))
+    #expect(await h.passRetryBackoff(.seconds(2)))
     #expect(await eventually { !h.state.isMicAvailable })
+    #expect(h.micSTT.startCount == 4)
+    #expect(!h.session.isTranscriptRetryPending)
     #expect(h.state.status == .listening)
     await h.session.beginSayIt()
     #expect(h.state.sayIt == nil)
@@ -575,16 +656,334 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(await eventually { h.mic.stopCount >= 1 })  // The microphone is turned off.
   }
 
-  @Test func sayItSTTFailureEndsTheCardCleanly() async throws {
+  @Test func reconnectEventsDoNotResetTheFailureCount() async throws {
+    // Starts 0 and 1 fail; run 0 (start 2) only reconnects before its provider gives up;
+    // start 3 fails: the fourth failure in a row.
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0, 1, 3]))
+    try await h.session.start()
+    #expect(await h.passRetryBackoff(.milliseconds(500)))
+    #expect(await h.passRetryBackoff(.seconds(1)))
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    h.micSTT.send(.connectionLost, run: 0)
+    h.micSTT.send(.reconnected, run: 0)
+    h.micSTT.finish(run: 0)
+    #expect(await h.passRetryBackoff(.seconds(2)))
+    #expect(await eventually { !h.state.isMicAvailable })
+  }
+
+  @Test func aTranscriptResetsTheFailureCount() async throws {
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0, 1, 3]))
+    try await h.session.start()
+    #expect(await h.passRetryBackoff(.milliseconds(500)))
+    #expect(await h.passRetryBackoff(.seconds(1)))
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    // The run heard the user, so its end is a first failure again: back to 0.5 s.
+    h.micSTT.send(.partial("Hi"), run: 0)
+    h.micSTT.finish(run: 0)
+    #expect(await h.passRetryBackoff(.milliseconds(500)))
+    #expect(await h.passRetryBackoff(.seconds(1)))
+    #expect(await eventually { h.micSTT.runCount == 2 })
+    #expect(h.state.isMicAvailable)
+  }
+
+  @Test func aPendingRetryIsDroppedWhenSayItTakesTheMic() async throws {
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0]))
+    try await h.session.start()
+    #expect(await eventually { h.session.isTranscriptRetryPending })
+    await h.session.beginSayIt()
+    #expect(!h.session.isTranscriptRetryPending)
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    h.micSTT.send(.partial("Hola"), run: 0)
+    #expect(await eventually { h.state.sayIt?.source == "Hola" })
+    await h.session.endSayIt()
+    #expect(await eventually { h.micSTT.runCount == 2 })
+    #expect(h.micSTT.language(run: 1) == english)
+
+    // The old retry's deadline passes: no extra run.
+    h.clock.advance(by: .seconds(1))
+    await settle()
+    #expect(h.micSTT.startCount == 3)
+  }
+
+  @Test func stopCancelsAPendingRetry() async throws {
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [0]))
+    try await h.session.start()
+    #expect(await eventually { h.session.isTranscriptRetryPending })
+    await h.session.stop()
+    #expect(!h.session.isTranscriptRetryPending)
+    #expect(await eventually { h.clock.tickerCount == 0 })
+    h.clock.advance(by: .seconds(1))
+    await settle()
+    #expect(h.micSTT.startCount == 1)
+  }
+
+  @Test func aFailedSayItShowsANoticeAndKeepsTheMicLane() async throws {
     let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [1]))
     try await h.session.start()
     #expect(await eventually { h.micSTT.runCount == 1 })
     await h.session.beginSayIt()
     #expect(await eventually { h.micSTT.startCount == 2 })
-    #expect(await eventually { h.state.sayIt == nil && !h.state.isMicAvailable })
+    let failed = SayItCard(source: "", isWorking: false, notice: Session.sayItFailedNotice)
+    #expect(await eventually { h.state.sayIt == failed })
+    #expect(h.state.isMicAvailable)
+
+    // Letting go restores the transcript run; the notice stays.
     await h.session.endSayIt()
-    #expect(h.state.sayIt == nil)
-    #expect(h.micSTT.startCount == 2)
+    #expect(h.state.sayIt == failed)
+    #expect(await eventually { h.micSTT.runCount == 2 })
+    #expect(h.micSTT.language(run: 1) == english)
+    h.micSTT.send(.committed("See you"), run: 1)
+    #expect(await eventually { h.state.lines.last?.original == "See you" })
+    #expect(h.mic.stopCount == 0)
+
+    // The next press works.
+    await h.session.beginSayIt()
+    #expect(await eventually { h.micSTT.runCount == 3 })
+    #expect(h.state.sayIt == SayItCard(source: "", isWorking: true))
+    h.micSTT.send(.partial("Hola"), run: 2)
+    #expect(await eventually { h.state.sayIt?.source == "Hola" })
+    await h.session.endSayIt()
+    #expect(h.state.sayIt?.translation == "theirs:Hola")
+  }
+
+  @Test func aSayItFailingAfterTheKeyIsReleasedStillShowsTheNotice() async throws {
+    // A slow connect: the say-it start fails only after the user let go.
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, failingStarts: [1], gated: true))
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.startCount == 1 })
+    await h.session.beginSayIt()
+    #expect(await eventually { h.micSTT.startCount == 2 })
+    let end = Task { await h.session.endSayIt() }
+    #expect(await eventually { h.micSTT.startCount == 3 })
+    h.micSTT.openGate()
+    await end.value
+    #expect(
+      h.state.sayIt == SayItCard(source: "", isWorking: false, notice: Session.sayItFailedNotice))
+    #expect(h.state.isMicAvailable)
+    #expect(await eventually { h.micSTT.runCount == 2 })
+  }
+
+  @Test func startWarmsUpWithoutWaiting() async throws {
+    // Every warm-up here never finishes: `start` must not wait for any of them.
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, preparesForever: true))
+    try await h.session.start()
+    #expect(h.state.status == .listening)
+    let assistant = try #require(h.assistant)
+    #expect(await eventually { assistant.warmUpCount == 1 })
+    #expect(
+      await eventually {
+        h.translator.warmedPairs == [LanguagePair(theirs: english, mine: spanish)]
+      })
+    // The say-it language's speech model is fetched now, not on the first press.
+    #expect(await eventually { h.micSTT.preparedLanguages == [spanish] })
+    #expect(h.remoteSTT.preparedLanguages.isEmpty)
+  }
+
+  @Test func aFailedSpeechModelPreparationDoesNotStopTheSession() async throws {
+    let h = Harness(micSTT: FakeSTT(commitsWhenAudioEnds: true, preparesForever: false))
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.preparedLanguages == [spanish] })
+    await settle()
+    #expect(h.state.status == .listening)
+    #expect(h.state.isMicAvailable)
+  }
+
+  // MARK: Early suggestions (at the 700 ms pause)
+
+  @Test func aBreathOrNoiseDoesNotCancelTheEarlyRequest() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
+
+    // A loud chunk with no words (a breath, a keyboard), another pause, then the turn end.
+    await h.speak()
+    await h.beQuiet(steps: 15)
+    await settle()
+    #expect(assistant.callCount == 1)
+    #expect(!assistant.isTerminated(call: 0))
+    #expect(h.state.suggestions.map(\.text) == ["Here"])
+  }
+
+  @Test func newWordsAfterThePauseCancelTheEarlyRequest() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
+
+    // Speech alone changes nothing; their next words answer an unfinished question.
+    await h.speak()
+    await settle()
+    #expect(!assistant.isTerminated(call: 0))
+    h.remoteSTT.send(.partial("Where do we start and when"))
+    #expect(await eventually { assistant.isTerminated(call: 0) })
+    #expect(h.state.suggestions.isEmpty)
+    #expect(h.state.terms.isEmpty)
+    assistant.yield(suggestions("Stale"), call: 0)
+
+    h.remoteSTT.send(.committed("Where do we start and when?"))
+    h.remoteSTT.send(.turnEnded)
+    #expect(await eventually { assistant.callCount == 2 })
+    #expect(assistant.turnText(call: 1) == "Where do we start and when?")
+    await settle()
+    #expect(h.state.suggestions.isEmpty)
+  }
+
+  @Test func anotherEarlyRequestNeedsThreeNewWordsOrASentenceEnd() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+
+    // One new word, then a pause: not worth another request.
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start and"))
+    #expect(await eventually { assistant.isTerminated(call: 0) })
+    await h.beQuiet(steps: 7)
+    await settle()
+    #expect(assistant.callCount == 1)
+
+    // Three more words since the last request: ask again.
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start and then we"))
+    #expect(await eventually { h.state.pendingRemoteText == "then we" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 2 })
+    #expect(assistant.turnText(call: 1) == "Where do we start and then we")
+
+    // One word that ends a sentence: ask again.
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start and then we go?"))
+    #expect(await eventually { h.state.pendingRemoteText == "go?" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 3 })
+    #expect(assistant.turnText(call: 2) == "Where do we start and then we go?")
+  }
+
+  @Test func earlyRequestsAreCappedAtThreePerTurn() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    let parts = ["One two three", "four five six", "seven eight nine", "ten eleven twelve"]
+    var utterance = ""
+    for part in parts {
+      utterance = utterance.isEmpty ? part : "\(utterance) \(part)"
+      await h.speak()
+      h.remoteSTT.send(.partial(utterance))
+      #expect(await eventually { h.state.pendingRemoteText == part })
+      await h.beQuiet(steps: 7)
+      await settle()
+    }
+    #expect(assistant.callCount == 3)
+
+    // The turn end still asks about the whole turn.
+    await h.beQuiet(steps: 8)
+    #expect(await eventually { assistant.callCount == 4 })
+    #expect(assistant.turnText(call: 3) == utterance)
+
+    // The cap is per turn.
+    await h.speak()
+    h.remoteSTT.send(.committed(utterance))
+    h.remoteSTT.send(.partial("Next question"))
+    #expect(await eventually { h.state.pendingRemoteText == "Next question" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 5 })
+    #expect(assistant.turnText(call: 4) == "Next question")
+  }
+
+  @Test func aTurnEndWithNoNewTextKeepsTheEarlyRequest() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+
+    // The provider's commit only adds punctuation, then ends the turn.
+    h.remoteSTT.send(.committed("Where do we start?"))
+    h.remoteSTT.send(.turnEnded)
+    await settle()
+    #expect(assistant.callCount == 1)
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
+
+    // The next turn's words don't cancel the turn's (adopted) request.
+    await h.speak()
+    h.remoteSTT.send(.partial("Next"))
+    #expect(await eventually { h.state.pendingRemoteText == "Next" })
+    await settle()
+    #expect(!assistant.isTerminated(call: 0))
+    #expect(h.state.suggestions.map(\.text) == ["Here"])
+  }
+
+  @Test func newTextAfterThePauseAsksAgain() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+
+    h.remoteSTT.send(.committed("Where do we start now?"))
+    h.remoteSTT.send(.turnEnded)
+    #expect(await eventually { assistant.callCount == 2 })
+    #expect(assistant.turnText(call: 1) == "Where do we start now?")
+    #expect(await eventually { assistant.isTerminated(call: 0) })
+  }
+
+  @Test func aFailedEarlyRequestIsRetriedAtTurnEnd() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.setFailure(.network(code: nil))
+    assistant.finish(call: 0)
+    #expect(await eventually { h.state.assistantNotice != nil })
+
+    assistant.setFailure(nil)
+    await h.beQuiet(steps: 8)
+    #expect(await eventually { assistant.callCount == 2 })
+    #expect(assistant.turnText(call: 1) == "Where do we start")
+  }
+
+  @Test func aPauseWithNothingSaidLeavesSuggestionsAlone() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.remoteTurn("How long will it take?")
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("A week"), call: 0)
+    #expect(await eventually { !h.state.suggestions.isEmpty })
+    // Their speech, then silence: the turn already ended, so the pause asks nothing.
+    await h.speak()
+    await h.beQuiet(steps: 7)
+    await settle()
+    #expect(assistant.callCount == 1)
+    #expect(h.state.suggestions.map(\.text) == ["A week"])
   }
 
   @Test func typedSayItWinsOverDictationInProgress() async throws {
@@ -633,6 +1032,17 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(h.remoteSTT.runCount == 1)
   }
 
+  @Test func aProviderFailureShowsItsReason() async throws {
+    let h = Harness()
+    try await h.session.start()
+    h.remoteSTT.send(.failed("ElevenLabs quota_exceeded"))
+    h.remoteSTT.finish(run: 0)
+    #expect(
+      await eventually {
+        h.state.status == .error("Transcription stopped: ElevenLabs quota_exceeded")
+      })
+  }
+
   @Test func transcriptionEndingStopsTheSessionAndAllowsARestart() async throws {
     let h = Harness()
     try await h.session.start()
@@ -641,7 +1051,8 @@ private func suggestions(_ texts: String...) -> AssistResult {
     h.remoteSTT.finish(run: 0)
     #expect(await eventually { h.state.status == .error("Transcription stopped") })
     #expect(h.remoteLines == ["Last words"])
-    #expect(!h.remote.isRunning)
+    // The error shows first; the capture stops right after (the stop is awaited later).
+    #expect(await eventually { !h.remote.isRunning })
 
     try await h.session.start()
     #expect(h.state.status == .listening)
@@ -676,7 +1087,7 @@ private func suggestions(_ texts: String...) -> AssistResult {
     var committed: Duration?
     let deadline = ContinuousClock.now + .seconds(2)
     while committed == nil, ContinuousClock.now < deadline {
-      committed = await latency.summary()[.committed]
+      committed = await latency.summary()[.committed]?.p50
       try? await Task.sleep(for: .milliseconds(1))
     }
     #expect(committed == .milliseconds(600))
@@ -1177,4 +1588,222 @@ private func suggestions(_ texts: String...) -> AssistResult {
     }
     #expect(expected.isSubset(of: keys))
   }
+
+  @Test func translationLatencyIsMeasuredPerSentence() async throws {
+    let latency = LatencyLog()
+    let h = Harness(assistant: nil, latency: latency)
+    try await h.session.start()
+    // "Hello there." is complete at t0 and stable at t0 + 300 ms, when it is translated.
+    h.remoteSTT.send(.partial("Hello there. How are you"))
+    #expect(await eventually { h.state.pendingRemoteText == "Hello there. How are you" })
+    h.clock.advance(by: .milliseconds(300))
+    #expect(await eventually { h.state.lines.first?.translation != nil })
+    // The commit flushes the rest. It adds no words, so its last word arrived with the
+    // partial (t0), and it is translated at t0 + 300 ms too.
+    h.remoteSTT.send(.committed("Hello there. How are you?"))
+    #expect(await eventually { h.state.lines.count == 2 && h.state.lines[1].translation != nil })
+
+    var stat: LatencyStat?
+    let deadline = ContinuousClock.now + .seconds(2)
+    while stat?.count != 2, ContinuousClock.now < deadline {
+      stat = await latency.summary()[.translated]
+      try? await Task.sleep(for: .milliseconds(1))
+    }
+    #expect(stat == LatencyStat(p50: .milliseconds(300), p90: .milliseconds(300), count: 2))
+  }
+
+  @Test func pauseFlushedTextIsTimedFromItsLastWord() async throws {
+    let latency = LatencyLog()
+    let h = Harness(assistant: nil, latency: latency)
+    try await h.session.start()
+    // The words arrive at t0; the pause flushes them at t0 + 700 ms, when they are translated.
+    await h.speak()
+    h.remoteSTT.send(.partial("How are you"))
+    #expect(await eventually { h.state.pendingRemoteText == "How are you" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { h.state.lines.first?.translation != nil })
+    let stat = await waitForStat(.translated, count: 1, in: latency)
+    #expect(stat == LatencyStat(p50: .milliseconds(700), p90: .milliseconds(700), count: 1))
+  }
+
+  @Test func wordsACommitAddsAreTimedFromTheCommit() async throws {
+    let latency = LatencyLog()
+    let h = Harness(assistant: nil, latency: latency)
+    try await h.session.start()
+    h.remoteSTT.send(.partial("Hello there"))
+    #expect(await eventually { h.state.pendingRemoteText == "Hello there" })
+    h.clock.advance(by: .milliseconds(300))
+    h.remoteSTT.send(.committed("Hello there, my friend."))
+    #expect(await eventually { h.state.lines.first?.translation != nil })
+    let stat = await waitForStat(.translated, count: 1, in: latency)
+    #expect(stat == LatencyStat(p50: .zero, p90: .zero, count: 1))
+  }
+
+  @Test func anAdoptedEarlyRequestIsTimedFromItsFirstResult() async throws {
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    // Speech ends at t0 + 100 ms (one 100 ms chunk); the pause at t0 + 700 ms asks early and
+    // the first result arrives then.
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { !h.state.suggestions.isEmpty })
+    // A breath and a second pause add no words: they don't move the turn's speech end.
+    await h.speak()
+    await h.beQuiet(steps: 15)
+    await settle()
+    #expect(assistant.callCount == 1)
+    let stat = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
+    #expect(stat == LatencyStat(p50: .milliseconds(600), p90: .milliseconds(600), count: 1))
+  }
+
+  @Test func aCancelledEarlyRequestIsNotTimed() async throws {
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { !h.state.suggestions.isEmpty })
+    await h.speak()
+    h.remoteSTT.send(.committed("Where do we start and when?"))
+    h.remoteSTT.send(.turnEnded)
+    #expect(await eventually { assistant.callCount == 2 })
+    // The turn's own request hasn't answered yet: no suggestion latency for this turn.
+    _ = await waitForStat(.committed, count: 1, in: latency)
+    await settle()
+    #expect(await latency.summary()[.firstSuggestionToken] == nil)
+    assistant.yield(suggestions("Soon"), call: 1)
+    #expect(await waitForStat(.firstSuggestionToken, count: 1, in: latency) != nil)
+  }
+
+  @Test func aCoughAfterTheTurnEndedDoesNotMoveThatTurnsSpeechEnd() async throws {
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 15)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    _ = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
+    // Speech ended at t0 + 100 ms; the first result came at the turn end, t0 + 1.5 s.
+    let first = LatencyStat(p50: .milliseconds(1400), p90: .milliseconds(1400), count: 1)
+    #expect(await latency.summary()[.firstSuggestionToken] == first)
+    // A cough and a pause after the turn ended, with no words.
+    await h.speak()
+    await h.beQuiet(steps: 7)
+    await settle()
+    #expect(await latency.summary()[.firstSuggestionToken] == first)
+  }
+
+  @Test func providerTurnEndsBeforeThePauseAreTimedFromTheAudio() async throws {
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    // Turn 1: speech ends at t0 + 100 ms; the provider commits and ends the turn at t0 +
+    // 300 ms, before the audio pause (t0 + 700 ms), which still belongs to turn 1.
+    await h.speak()
+    await h.beQuiet(steps: 3)
+    h.remoteTurn("Hello there.")
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Hi"), call: 0)
+    #expect(await eventually { !h.state.suggestions.isEmpty })
+    await h.beQuiet(steps: 4)
+    let first = LatencyStat(p50: .milliseconds(200), p90: .milliseconds(200), count: 1)
+    #expect(await waitForStat(.firstSuggestionToken, toBe: first, in: latency) == first)
+    #expect(await waitForStat(.committed, toBe: first, in: latency) == first)
+
+    // Long quiet, then turn 2 the same way: speech ends at t1 + 100 ms, commit at t1 + 200 ms.
+    // It is timed from its own speech end, never from turn 1's.
+    await h.beQuiet(steps: 20)
+    await h.speak()
+    await h.beQuiet(steps: 2)
+    h.remoteTurn("Second one.")
+    #expect(await eventually { assistant.callCount == 2 })
+    await h.beQuiet(steps: 5)
+    let both = LatencyStat(p50: .milliseconds(150), p90: .milliseconds(200), count: 2)
+    #expect(await waitForStat(.committed, toBe: both, in: latency) == both)
+  }
+
+  @Test func aBreathBeforeAProviderTurnEndDoesNotMoveItsSpeechEnd() async throws {
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    // Speech ends at t0 + 100 ms; the pause at t0 + 700 ms asks early, answered at once.
+    await h.speak()
+    h.remoteSTT.send(.partial("Where do we start"))
+    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
+    await h.beQuiet(steps: 7)
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Here"), call: 0)
+    #expect(await eventually { !h.state.suggestions.isEmpty })
+    // A breath, then the provider ends the turn (same words) before the breath's pause.
+    await h.speak()
+    await h.beQuiet(steps: 2)
+    h.remoteSTT.send(.committed("Where do we start?"))
+    h.remoteSTT.send(.turnEnded)
+    await h.beQuiet(steps: 5)
+    await settle()
+    #expect(assistant.callCount == 1)
+    let stat = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
+    #expect(stat == LatencyStat(p50: .milliseconds(600), p90: .milliseconds(600), count: 1))
+  }
+
+  @Test func aLateCommitAfterATurnIsTimedFromItsOwnPause() async throws {
+    // A provider with no partials (like Apple's) commits after the detector's turn end.
+    let latency = LatencyLog()
+    let h = Harness(latency: latency)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    for (index, text) in ["Where are you?", "And you?"].enumerated() {
+      // Speech ends 100 ms after it starts; the commit comes at the turn end, 1.5 s later.
+      await h.speak()
+      await h.beQuiet(steps: 15)
+      h.remoteSTT.send(.committed(text))
+      #expect(await eventually { assistant.callCount == index + 1 })
+    }
+    let both = LatencyStat(p50: .milliseconds(1400), p90: .milliseconds(1400), count: 2)
+    #expect(await waitForStat(.committed, toBe: both, in: latency) == both)
+  }
+}
+
+/// Polls the latency summary until `event` is `expected` (or 2 s pass), for marks that a later
+/// pause may still move.
+private func waitForStat(_ event: LatencyEvent, toBe expected: LatencyStat, in latency: LatencyLog)
+  async -> LatencyStat?
+{
+  var stat: LatencyStat?
+  let deadline = ContinuousClock.now + .seconds(2)
+  while stat != expected, ContinuousClock.now < deadline {
+    stat = await latency.summary()[event]
+    try? await Task.sleep(for: .milliseconds(1))
+  }
+  return stat
+}
+
+/// Polls the latency summary until `event` has `count` samples (or 2 s pass).
+private func waitForStat(_ event: LatencyEvent, count: Int, in latency: LatencyLog) async
+  -> LatencyStat?
+{
+  var stat: LatencyStat?
+  let deadline = ContinuousClock.now + .seconds(2)
+  while stat?.count != count, ContinuousClock.now < deadline {
+    stat = await latency.summary()[event]
+    try? await Task.sleep(for: .milliseconds(1))
+  }
+  return stat
 }

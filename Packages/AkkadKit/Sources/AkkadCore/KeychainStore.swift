@@ -21,6 +21,24 @@ public enum KeychainError: Error, Equatable, Sendable {
   case invalidData
 }
 
+/// Whether a key is stored, as far as the Keychain can say right now.
+public enum SecretPresence: Sendable, Equatable {
+  case present
+  case missing
+  /// The Keychain didn't answer (locked, access not allowed now, or another error): the key
+  /// may well be there.
+  case unavailable
+
+  /// Reads a Keychain lookup's status. Only `errSecItemNotFound` means the key is missing.
+  public init(status: OSStatus) {
+    switch status {
+    case errSecSuccess: self = .present
+    case errSecItemNotFound: self = .missing
+    default: self = .unavailable
+    }
+  }
+}
+
 /// `SecretStore` backed by the macOS Keychain (generic passwords, one item per `SecretKey`).
 public struct KeychainStore: SecretStore {
   private let service: String
@@ -47,6 +65,17 @@ public struct KeychainStore: SecretStore {
     default:
       throw KeychainError.unexpectedStatus(status)
     }
+  }
+
+  /// Whether `key` is stored, asking for the item's attributes only. Reading the value makes
+  /// macOS ask for Keychain access again after a rebuild that isn't signed with a stable
+  /// team; this doesn't.
+  public func presence(of key: SecretKey) -> SecretPresence {
+    var query = baseQuery(for: key)
+    query[kSecReturnAttributes as String] = true
+    query[kSecMatchLimit as String] = kSecMatchLimitOne
+    var attributes: CFTypeRef?
+    return SecretPresence(status: SecItemCopyMatching(query as CFDictionary, &attributes))
   }
 
   public func set(_ value: String?, for key: SecretKey) throws {

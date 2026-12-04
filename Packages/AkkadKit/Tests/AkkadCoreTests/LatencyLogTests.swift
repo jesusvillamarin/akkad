@@ -16,7 +16,8 @@ import Testing
     await log.mark(.translated, turn: turnB, at: base + .seconds(12))
 
     let summary = await log.summary()
-    #expect(summary[.translated] == .milliseconds(1500))
+    #expect(summary[.translated]?.p50 == .milliseconds(1500))
+    #expect(summary[.translated]?.count == 2)
     #expect(summary[.speechEnded] == nil)
   }
 
@@ -29,7 +30,48 @@ import Testing
       await log.mark(.committed, turn: turn, at: base + .seconds(seconds))
     }
     let summary = await log.summary()
-    #expect(summary[.committed] == .seconds(2))
+    #expect(summary[.committed]?.p50 == .seconds(2))
+  }
+
+  @Test func p90IsTheNearestRankValue() async {
+    let log = LatencyLog()
+    let base = ContinuousClock.now
+    // 10 samples, 100 ms ... 1000 ms, marked out of order.
+    for milliseconds in [700, 100, 1000, 300, 900, 200, 500, 800, 400, 600] {
+      let turn = UUID()
+      await log.mark(.speechEnded, turn: turn, at: base)
+      await log.mark(.firstSuggestionToken, turn: turn, at: base + .milliseconds(milliseconds))
+    }
+    let stat = await log.summary()[.firstSuggestionToken]
+    // Nearest rank: ceil(0.9 * 10) = 9th smallest.
+    #expect(stat == LatencyStat(p50: .milliseconds(550), p90: .milliseconds(900), count: 10))
+  }
+
+  @Test func oneSampleIsItsOwnP50AndP90() async {
+    let log = LatencyLog()
+    let base = ContinuousClock.now
+    let turn = UUID()
+    await log.mark(.speechEnded, turn: turn, at: base)
+    await log.mark(.committed, turn: turn, at: base + .milliseconds(420))
+    let stat = await log.summary()[.committed]
+    #expect(stat == LatencyStat(p50: .milliseconds(420), p90: .milliseconds(420), count: 1))
+  }
+
+  @Test func countsAreKeptPerEvent() async {
+    let log = LatencyLog()
+    let base = ContinuousClock.now
+    let turn = UUID()
+    await log.mark(.speechEnded, turn: turn, at: base)
+    await log.mark(.committed, turn: turn, at: base + .milliseconds(200))
+    for milliseconds in [300, 500] {
+      let sentence = UUID()
+      await log.mark(.speechEnded, turn: sentence, at: base)
+      await log.mark(.translated, turn: sentence, at: base + .milliseconds(milliseconds))
+    }
+    let summary = await log.summary()
+    #expect(summary[.committed]?.count == 1)
+    #expect(summary[.translated]?.count == 2)
+    #expect(summary[.firstSuggestionToken] == nil)
   }
 
   @Test func reportsEachStepSeparately() async {
@@ -42,9 +84,9 @@ import Testing
     await log.mark(.firstSuggestionToken, turn: turn, at: base + .milliseconds(900))
 
     let summary = await log.summary()
-    #expect(summary[.committed] == .milliseconds(200))
-    #expect(summary[.translated] == .milliseconds(600))
-    #expect(summary[.firstSuggestionToken] == .milliseconds(900))
+    #expect(summary[.committed]?.p50 == .milliseconds(200))
+    #expect(summary[.translated]?.p50 == .milliseconds(600))
+    #expect(summary[.firstSuggestionToken]?.p50 == .milliseconds(900))
   }
 
   @Test func turnsWithoutSpeechEndedAreIgnored() async {

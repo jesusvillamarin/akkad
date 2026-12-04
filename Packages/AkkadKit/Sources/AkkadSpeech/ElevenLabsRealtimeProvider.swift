@@ -1,5 +1,6 @@
 import AkkadAudio
 import Foundation
+import os
 
 public enum ElevenLabsRealtimeError: Error, Equatable {
   /// No API key was configured.
@@ -35,14 +36,30 @@ public enum ElevenLabsRealtimeError: Error, Equatable {
 /// `invalid_request`, `input_error`, `chunk_size_exceeded`), the event stream finishes.
 /// `SpeechEvent` has no error case; a finished stream tells the session the lane stopped.
 ///
-/// End of audio: if a partial is showing, the provider sends a final `commit: true` and waits
-/// up to `finalCommitTimeout` (2 s) for the commit before finishing; otherwise it finishes at
-/// once. Dropping the returned stream closes the socket.
+/// Idle close: when the server ends a session for `insufficient_audio_activity` (long
+/// silence) and no partial is showing, the provider reconnects quietly: no `.connectionLost` /
+/// `.reconnected`, and the reconnect budget is untouched. The first such reconnect is
+/// immediate. Idle closes in a row of connections that carried under 5 s of audio back off
+/// like failures (0.5 s doubling to 8 s, from the second one), so a server that drops every
+/// new session is not hammered. If the quiet reconnect fails, the ordinary reconnect (with
+/// events and budget) takes over.
+///
+/// End of audio: if any audio was sent since the server's last commit (or a partial is
+/// showing), the provider flushes the half-built batch with a final `commit: true` and waits
+/// up to `finalCommitTimeout` (2 s) for the commit before finishing, so a short push-to-talk
+/// utterance the server hasn't shown yet is still transcribed. Otherwise it finishes at once.
+/// The final commit always carries at least 10 ms of audio (the tail, padded with silence),
+/// never an empty chunk. An `input_error` in reply to it is not fatal to the words: the
+/// partial showing, if any, is emitted as `.committed` + `.turnEnded`, then the stream
+/// finishes as usual.
+/// Dropping the returned stream closes the socket.
 ///
 /// The API key travels only in the `xi-api-key` header; it is never logged or put in errors.
 public final class ElevenLabsRealtimeProvider: SpeechToTextProvider {
   /// Samples per outgoing audio message: 50 ms at 16 kHz.
   static let batchSamples = 800
+  /// Least audio sent with the final commit: 10 ms at 16 kHz.
+  static let minimumCommitSamples = 160
 
   private let apiKey: String
   private let makeTransport: @Sendable () -> any WebSocketTransport
@@ -172,7 +189,7 @@ public final class ElevenLabsRealtimeProvider: SpeechToTextProvider {
       }
     }
     guard !Task.isCancelled else { return }
-    await lane.audioDidEnd(remainder: batch)
+    await lane.audioDidEnd(remainder: batch, generation: batchGeneration)
   }
 }
 
@@ -206,6 +223,20 @@ actor ElevenLabsLane {
   /// The partial currently showing; nil or empty when nothing is uncommitted.
   private var lastPartial: String?
   private var audioEnded = false
+  /// Audio was sent on this connection since the server's last commit, so the end of the
+  /// audio needs a final commit.
+  private var audioSinceCommit = false
+  /// Audio messages sent on the current connection.
+  private var sentOnConnection = 0
+  /// The final commit went out; the server's answer to it ends the stream.
+  private var isAwaitingFinalCommit = false
+  /// The pending reconnect follows an idle close: no events, no budget.
+  private var isQuietReconnect = false
+  /// Consecutive idle closes of short-lived connections (paces quiet reconnects).
+  private var quickIdleCloses = 0
+  /// An idle close of a connection that carried at least this much audio (5 s) is an
+  /// ordinary idle timeout, not a server dropping every session.
+  static let idleCloseMinimumMessages = 100
 
   init(
     request: URLRequest,
@@ -254,6 +285,10 @@ actor ElevenLabsLane {
     let transport = transport
     do {
       try await transport.send(text)
+      if sendGeneration == generation {
+        audioSinceCommit = true
+        sentOnConnection += 1
+      }
     } catch {
       await connectionLost(generation: sendGeneration)
     }
@@ -267,12 +302,15 @@ actor ElevenLabsLane {
     if message.isHealthy { attempts = 0 }
     switch message {
     case .partialTranscript(let partial):
+      quickIdleCloses = 0
       if partial != (lastPartial ?? "") {
         lastPartial = partial
         continuation.yield(.partial(partial))
       }
       return .proceed
     case .committedTranscript(let committed):
+      quickIdleCloses = 0
+      audioSinceCommit = false
       if committed.isEmpty && hasPendingPartial { continuation.yield(.partial("")) }
       lastPartial = nil
       for event in message.speechEvents { continuation.yield(event) }
@@ -281,10 +319,34 @@ actor ElevenLabsLane {
         return .stop
       }
       return .proceed
-    case .fatalError:
+    case .fatalError(let type):
+      speechLog.error("ElevenLabs error \(type, privacy: .public), ending the lane")
+      // The server refused the final commit's input: no commit will come. Keep the words it
+      // was showing, then end the run normally.
+      let isFinalCommitRefused = type == ElevenLabsMessages.inputErrorType && isAwaitingFinalCommit
+      if isFinalCommitRefused, let partial = lastPartial, !partial.isEmpty {
+        continuation.yield(.committed(partial))
+        continuation.yield(.turnEnded)
+      }
+      if !isFinalCommitRefused { continuation.yield(.failed("ElevenLabs \(type)")) }
       await finish()
       return .stop
-    case .recoverableError:
+    case .recoverableError(let type):
+      speechLog.error("ElevenLabs error \(type, privacy: .public), reconnecting")
+      return .reconnect
+    case .idleClose:
+      speechLog.info(
+        "ElevenLabs idle close after \(self.sentOnConnection) audio messages")
+      if audioEnded {
+        await finish()
+        return .stop
+      }
+      // Uncommitted words need the ordinary path: the session flushes them on
+      // `.connectionLost`.
+      guard !hasPendingPartial else { return .reconnect }
+      quickIdleCloses =
+        sentOnConnection >= Self.idleCloseMinimumMessages ? 1 : quickIdleCloses + 1
+      isQuietReconnect = true
       return .reconnect
     case .sessionStarted, .ignored:
       return .proceed
@@ -295,21 +357,50 @@ actor ElevenLabsLane {
   /// pending receive so the receive loop starts reconnecting.
   func connectionLost(generation lostGeneration: Int) async {
     guard state == .connected, lostGeneration == generation else { return }
+    speechLog.info(
+      "ElevenLabs connection \(lostGeneration) lost after \(self.sentOnConnection) audio messages")
     state = .disconnected
     lastPartial = nil
-    continuation.yield(.connectionLost)
+    audioSinceCommit = false
+    if !isQuietReconnect { continuation.yield(.connectionLost) }
     await transport.close()
   }
 
   /// Reconnects with backoff. Returns true once connected; false after finishing (budget
   /// exhausted, audio ended, cancelled).
   func reconnect() async -> Bool {
+    if isQuietReconnect, state == .disconnected {
+      isQuietReconnect = false
+      guard !audioEnded else {
+        await finish()
+        return false
+      }
+      // The first idle close reconnects at once (the speaker may start again any moment);
+      // repeats of short-lived sessions back off.
+      if quickIdleCloses > 1 {
+        do {
+          try await sleep(ElevenLabsRealtimeProvider.backoff(attempt: quickIdleCloses - 1))
+        } catch {
+          await finish()
+          return false
+        }
+      }
+      if await connectNew() { return true }
+      // The quiet attempt failed: a real outage. Tell the session and go on as usual.
+      guard state == .disconnected else { return state == .connected }
+      continuation.yield(.connectionLost)
+    }
     while state == .disconnected {
       guard !audioEnded, attempts < maxReconnects else {
+        if !audioEnded {
+          speechLog.error("ElevenLabs: \(self.attempts) reconnects failed, giving up")
+          continuation.yield(.failed("ElevenLabs connection lost"))
+        }
         await finish()
         return false
       }
       attempts += 1
+      speechLog.info("ElevenLabs reconnect attempt \(self.attempts)")
       do {
         try await sleep(ElevenLabsRealtimeProvider.backoff(attempt: attempts))
       } catch {
@@ -317,35 +408,54 @@ actor ElevenLabsLane {
         return false
       }
       guard state == .disconnected else { break }
-
-      let candidate = makeTransport()
-      do {
-        try await candidate.connect(request)
-      } catch {
-        await candidate.close()
-        continue
+      if await connectNew() {
+        continuation.yield(.reconnected)
+        return true
       }
-      guard state == .disconnected else {
-        await candidate.close()
-        break
-      }
-      transport = candidate
-      generation += 1
-      state = .connected
-      continuation.yield(.reconnected)
-      return true
     }
     return state == .connected
   }
 
-  /// The audio stream finished. Flushes the last segment when a partial is showing and waits
-  /// (bounded) for its commit; otherwise finishes now.
-  func audioDidEnd(remainder: [Int16]) async {
+  /// Opens a new connection; true once it is the live one. False when the connect failed or
+  /// the lane is no longer waiting for a connection (finished meanwhile).
+  private func connectNew() async -> Bool {
+    let candidate = makeTransport()
+    do {
+      try await candidate.connect(request)
+    } catch {
+      await candidate.close()
+      return false
+    }
+    guard state == .disconnected else {
+      await candidate.close()
+      return false
+    }
+    transport = candidate
+    generation += 1
+    sentOnConnection = 0
+    state = .connected
+    speechLog.info("ElevenLabs connection \(self.generation) open")
+    return true
+  }
+
+  /// The audio stream finished. When audio went out since the server's last commit (or a
+  /// partial is showing), sends the half-built batch `remainder` (built for connection
+  /// `remainderGeneration`) with `commit: true` and waits (bounded) for that commit;
+  /// otherwise finishes now. The commit carries at least `minimumCommitSamples`: a shorter
+  /// tail (often none) is padded with silence.
+  func audioDidEnd(remainder: [Int16], generation remainderGeneration: Int?) async {
     audioEnded = true
-    guard state == .connected, hasPendingPartial else {
+    var remainder = remainderGeneration == generation ? remainder : []
+    guard state == .connected, audioSinceCommit || hasPendingPartial || !remainder.isEmpty
+    else {
       await finish()
       return
     }
+    let minimum = ElevenLabsRealtimeProvider.minimumCommitSamples
+    if remainder.count < minimum {
+      remainder.append(contentsOf: repeatElement(0, count: minimum - remainder.count))
+    }
+    isAwaitingFinalCommit = true
     await send(
       ElevenLabsMessages.audioMessage(remainder, commit: true), generation: generation)
     let timeout = finalCommitTimeout
@@ -355,11 +465,14 @@ actor ElevenLabsLane {
     }
   }
 
-  /// Finishes the event stream and closes the socket. Idempotent.
+  /// Closes the socket, then finishes the event stream, so a consumer that sees the end (and
+  /// may start again at once) never has the old socket still open. Idempotent.
   func finish() async {
     guard state != .finished else { return }
     state = .finished
-    continuation.finish()
     await transport.close()
+    continuation.finish()
   }
 }
+
+private let speechLog = Logger(subsystem: "dev.akkad.Akkad", category: "speech")

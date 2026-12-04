@@ -20,6 +20,17 @@ private func texts(_ units: [SentenceUnit]) -> [String] { units.map(\.text) }
     #expect(segmenter.pendingText == "The onboarding")
   }
 
+  @Test func stableSentencesCarryWhenTheyWereCompletedAndFlushesDoNot() {
+    var segmenter = SentenceSegmenter()
+    _ = segmenter.onPartial("Hello there.", at: at(0))
+    _ = segmenter.onPartial("Hello there. How are", at: at(150))
+    let stable = segmenter.onTick(at: at(300))
+    #expect(stable.map(\.completedAt) == [at(0)])
+    let flushed = segmenter.onPause()
+    #expect(texts(flushed) == ["How are"])
+    #expect(flushed.map(\.completedAt) == [nil])
+  }
+
   @Test func neverEmitsTheSameSentenceTwice() {
     var segmenter = SentenceSegmenter()
     _ = segmenter.onPartial("We need to refactor. The onboarding", at: at(0))

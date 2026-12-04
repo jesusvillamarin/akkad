@@ -38,11 +38,27 @@ public final class AppleTranslator: Translator {
     return try await sessions.translate(
       text, from: direction.source(in: pair), to: direction.target(in: pair))
   }
+
+  /// Creates the session for both directions and translates one word in each, so the first
+  /// real sentence doesn't pay the model's cold start (it queues behind the warm-up at worst).
+  /// A direction whose model isn't installed is skipped (nothing is downloaded).
+  public func warmUp(pair: LanguagePair) async {
+    async let theirsToMine = try? translate("OK", pair: pair, direction: .theirsToMine)
+    async let mineToTheirs = try? translate("OK", pair: pair, direction: .mineToTheirs)
+    _ = await (theirsToMine, mineToTheirs)
+  }
+
+  /// "source>target" of each direction with a loaded session, sorted. For tests.
+  var loadedDirections: [String] {
+    get async { await sessions.keys }
+  }
 }
 
 /// One `Lane` per direction, created after checking the model is installed.
 private actor SessionCache {
   private var lanes: [String: Lane] = [:]
+
+  var keys: [String] { lanes.keys.sorted() }
 
   func translate(_ text: String, from source: Locale.Language, to target: Locale.Language)
     async throws -> String

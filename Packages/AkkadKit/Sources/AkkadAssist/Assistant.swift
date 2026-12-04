@@ -4,8 +4,9 @@ import Foundation
 /// Suggests replies (and explains hard terms) for the other person's latest turn.
 ///
 /// `suggest` returns a stream of cumulative `AssistResult`s: a new value each time another
-/// suggestion or term finishes streaming, so the first reply shows before the whole answer is
-/// done. The stream buffers only the newest value (each value contains all earlier ones), so a
+/// suggestion's text, a suggestion or a term finishes streaming, so the first reply shows
+/// before the whole answer is done. The last suggestion of a value may still lack its
+/// translation (`""`); a later value completes it. The stream buffers only the newest value (each value contains all earlier ones), so a
 /// slow reader never falls behind.
 ///
 /// Each call cancels the previous one: its HTTP request is cancelled and its stream finishes.
@@ -17,8 +18,8 @@ import Foundation
 /// - Refusal: one empty `AssistResult()` is yielded, so the UI clears anything shown from the
 ///   refused answer, then the stream finishes. `lastFailure` is `.refused`.
 /// - Any other failure (HTTP, API error, network, cut-off): the stream finishes without a
-///   further value and `lastFailure` tells why. Values already yielded were complete
-///   suggestions and stay valid.
+///   further value and `lastFailure` tells why. Suggestions already yielded stay valid (the
+///   last one may lack its translation).
 /// - Cancellation (a newer `suggest`, or the consumer leaving) is not a failure.
 public actor Assistant {
   typealias TextStream =
@@ -32,19 +33,32 @@ public actor Assistant {
 
   private let pair: LanguagePair
   private let textStream: TextStream
+  private let warm: @Sendable () async -> Void
   private var current:
     (task: Task<Void, Never>, continuation: AsyncStream<AssistResult>.Continuation)?
   /// Identifies the latest `suggest`, so a superseded task can't set `lastFailure`.
   private var generation = 0
 
   public init(client: ClaudeClient, pair: LanguagePair) {
-    self.init(pair: pair) { client.streamText(system: $0, messages: $1, schema: $2) }
+    self.init(
+      pair: pair, warm: { await client.warmUp() },
+      textStream: { client.streamText(system: $0, messages: $1, schema: $2) })
   }
 
   /// Tests inject the text stream.
-  init(pair: LanguagePair, textStream: @escaping TextStream) {
+  init(
+    pair: LanguagePair, warm: @escaping @Sendable () async -> Void = {},
+    textStream: @escaping TextStream
+  ) {
     self.pair = pair
+    self.warm = warm
     self.textStream = textStream
+  }
+
+  /// Warms the connection to the API (no transcript is sent; never fails), so the first
+  /// suggestion request of a session starts faster.
+  public func warmUp() async {
+    await warm()
   }
 
   public func suggest(transcript: [Segment], latestRemoteTurn: String) -> AsyncStream<AssistResult>

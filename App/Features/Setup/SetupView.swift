@@ -1,4 +1,5 @@
 import AkkadCore
+import AkkadTranslation
 import SwiftUI
 import Translation
 
@@ -7,6 +8,9 @@ struct SetupView: View {
   @Bindable var model: AppModel
   /// Set to ask macOS for the language download; see `prepareLanguagePacks`.
   @State private var packRequest: TranslationSession.Configuration?
+  /// The directions already asked for since the last Start click, so a declined download
+  /// isn't asked for again.
+  @State private var askedPacks: [Direction] = []
   /// True from the click until `beginStart` hands over to the model or the pack prompt.
   @State private var isChecking = false
 
@@ -65,9 +69,19 @@ struct SetupView: View {
       }
     }
     .prepareLanguagePacks(packRequest) { cancelled in
-      packRequest = nil
       // Menu closed during the prompt: the user walked away, so don't start behind their back.
-      guard !cancelled else { return }
+      guard !cancelled else {
+        packRequest = nil
+        return
+      }
+      // The other direction may still be missing (one download can also cover it).
+      let next = await nextLanguagePack()
+      guard !Task.isCancelled else {
+        packRequest = nil
+        return
+      }
+      packRequest = next
+      guard next == nil else { return }
       // Its own task: SwiftUI cancels the translation task when this view goes away (the
       // menu swaps to the running summary), and the session must outlive it.
       Task { await model.start() }
@@ -76,19 +90,36 @@ struct SetupView: View {
 
   private var isBusy: Bool { model.isBusy || isChecking || packRequest != nil }
 
-  /// Checks the cheap things first, asks macOS to download the language pack when it is
-  /// missing (the download continues in `prepareLanguagePacks`), then starts.
+  /// Checks the cheap things first, asks macOS to download the language packs that are
+  /// missing, one direction at a time (the downloads continue in `prepareLanguagePacks`), then
+  /// starts.
   private func beginStart() async {
     guard !isBusy else { return }
     isChecking = true
     defer { isChecking = false }
     guard model.preflight() else { return }
-    if await model.translationStatus() == .supported {
-      let pair = model.settings.languagePair
-      packRequest = TranslationSession.Configuration(source: pair.theirs, target: pair.mine)
+    askedPacks = []
+    if let next = await nextLanguagePack() {
+      packRequest = next
       return
     }
     await model.start()
+  }
+
+  /// The next direction to ask macOS to download: theirs→mine (the transcript) first, then
+  /// mine→theirs (the say-it card). Each is asked for at most once per Start click, and after a
+  /// declined download nothing more is asked; `AppModel.start` then uses Claude, and the panel
+  /// says so.
+  private func nextLanguagePack() async -> TranslationSession.Configuration? {
+    let pair = model.settings.languagePair
+    let missing = await model.languagePacksToDownload()
+    // The last direction asked for is still missing: the download was declined or failed, so
+    // the other one isn't asked for either.
+    if let last = askedPacks.last, missing.contains(last) { return nil }
+    guard let direction = missing.first(where: { !askedPacks.contains($0) }) else { return nil }
+    askedPacks.append(direction)
+    return TranslationSession.Configuration(
+      source: direction.source(in: pair), target: direction.target(in: pair))
   }
 
   private func languagePicker(selection: Binding<SupportedLanguage>) -> some View {
@@ -114,10 +145,10 @@ struct SetupView: View {
 }
 
 extension View {
-  /// Runs Apple's language-pack consent and download once each time `request` becomes
-  /// non-nil, then calls `then` whether the user accepted or declined, passing true when the
-  /// task was cancelled (the view went away). `then` resets the request; `AppModel.start`
-  /// re-checks what is installed and falls back to Claude, or explains. Kept as one modifier
+  /// Runs Apple's language-pack consent and download each time `request` becomes non-nil or
+  /// changes, then calls `then` whether the user accepted or declined, passing true when the
+  /// task was cancelled (the view went away). `then` sets the next request or resets it;
+  /// `AppModel.start` re-checks what is installed and falls back to Claude, or explains. Kept as one modifier
   /// so it can move to a longer-lived window if the menu bar window proves too short-lived
   /// for the system's download prompt.
   func prepareLanguagePacks(

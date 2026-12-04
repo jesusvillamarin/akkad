@@ -71,6 +71,7 @@ import Testing
       engine: .cloud
     )
     #expect(settings.llmModel == "claude-opus-5-5")
+    #expect(settings.effort == .low)
     #expect(settings.micLaneEnabled == true)
     #expect(settings.debugLatencyLog == false)
   }
@@ -84,8 +85,32 @@ import Testing
     )
     settings.debugLatencyLog = true
     settings.micLaneEnabled = false
+    settings.effort = .high
+    settings.llmModel = "claude-sonnet-5-5"
     let data = try JSONEncoder().encode(settings)
     let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
     #expect(decoded == settings)
+  }
+
+  @Test func settingsSavedBeforeEffortExistedStillLoad() throws {
+    var settings = AppSettings(
+      languagePair: LanguagePair(
+        theirs: Locale.Language(identifier: "en"), mine: Locale.Language(identifier: "es")),
+      targetApp: .chrome,
+      engine: .cloud
+    )
+    settings.llmModel = "claude-sonnet-5-5"
+    settings.debugLatencyLog = true
+    var object = try #require(
+      JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
+    object["effort"] = nil
+    let old = try JSONDecoder().decode(
+      AppSettings.self, from: JSONSerialization.data(withJSONObject: object))
+    #expect(old == settings)
+
+    object["effort"] = "turbo"
+    let unknown = try JSONDecoder().decode(
+      AppSettings.self, from: JSONSerialization.data(withJSONObject: object))
+    #expect(unknown.effort == .low)
   }
 }

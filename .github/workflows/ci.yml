@@ -31,6 +31,11 @@ jobs:
         run: swift --version
       - name: Test AkkadKit
         run: swift test --package-path Packages/AkkadKit
+      # The tools aren't part of the app; building them keeps them from rotting.
+      - name: Build tap-spike
+        run: swift build --package-path Tools/tap-spike
+      - name: Build latency-bench
+        run: swift build --package-path Tools/latency-bench
 
   build-app:
     runs-on: macos-26
@@ -41,7 +46,21 @@ jobs:
       - name: Build app (unsigned)
         run: >-
           xcodebuild -project Akkad.xcodeproj -scheme Akkad -configuration Debug
-          -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+          -destination 'platform=macOS' -derivedDataPath build build CODE_SIGNING_ALLOWED=NO
+      # Without these keys macOS never shows the permission prompts and capture stays silent
+      # (design §5.2). They must come from App/Info.plist, so check the built app's copy.
+      - name: Check usage descriptions in Info.plist
+        run: |
+          plist=build/Build/Products/Debug/Akkad.app/Contents/Info.plist
+          contents=$(plutil -p "$plist")
+          missing=0
+          for key in NSAudioCaptureUsageDescription NSMicrophoneUsageDescription; do
+            if ! grep -q "\"$key\" => \"..*\"" <<<"$contents"; then
+              echo "::error file=App/Info.plist::$key is missing or empty in the built app's Info.plist"
+              missing=1
+            fi
+          done
+          exit "$missing"
 
   pr-title:
     if: github.event_name == 'pull_request'
@@ -49,7 +68,8 @@ jobs:
     permissions:
       pull-requests: read
     steps:
-      - uses: amannn/action-semantic-pull-request@v5
+      # Third-party action: pinned to a commit (Dependabot updates the SHA and the comment).
+      - uses: amannn/action-semantic-pull-request@0723387faaf9b38adef4775cd42cfd5155ed6017 # v5.5.3
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

@@ -130,7 +130,7 @@ private func loadMono16k(_ url: URL) throws -> [Int16] {
       switch event {
       case .partial: partials += 1
       case .committed(let text): committed.append(text)
-      case .turnEnded, .connectionLost, .reconnected: break
+      case .turnEnded, .connectionLost, .reconnected, .failed: break
       }
     }
     await feeder.value
@@ -139,5 +139,36 @@ private func loadMono16k(_ url: URL) throws -> [Int16] {
     let wer = wordErrorRate(reference, hypothesis)
     #expect(partials > 0)
     #expect(wer <= 0.25, "WER \(wer) for: \(hypothesis)")
+  }
+}
+
+@Suite struct AppleSpeechPrepareTests {
+  @Test(.timeLimit(.minutes(1))) func preparingAnUnsupportedLanguageThrowsWithoutDownloading()
+    async
+  {
+    // Klingon has no on-device model: `prepare` must say so (or that speech is unavailable).
+    let klingon = Locale.Language(identifier: "tlh")
+    await #expect {
+      try await AppleSpeechProvider.prepare(klingon)
+    } throws: { error in
+      guard let error = error as? AppleSpeechError else { return false }
+      return error == .unavailable || error == .unsupportedLanguage(klingon.maximalIdentifier)
+    }
+    #expect(await !AppleSpeechProvider.isInstalled(klingon))
+  }
+
+  @Test(
+    .enabled("needs the installed on-device English model") {
+      await AppleSpeechProvider.isInstalled(english)
+    },
+    .timeLimit(.minutes(1))
+  )
+  func preparingAnInstalledLanguageSucceeds() async throws {
+    try await AppleSpeechProvider().prepare(language: english)
+    #expect(await AppleSpeechProvider.isInstalled(english))
+  }
+
+  @Test func providersWithNothingToPrepareSucceed() async throws {
+    try await ElevenLabsRealtimeProvider(apiKey: "k").prepare(language: english)
   }
 }

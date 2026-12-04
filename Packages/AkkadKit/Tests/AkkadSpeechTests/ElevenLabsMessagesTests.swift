@@ -88,6 +88,11 @@ import Testing
     }
     let throttled = #"{"message_type":"commit_throttled","error":"x"}"#
     #expect(ElevenLabsMessages.decode(throttled) == .ignored)
+    let idle = ElevenLabsMessages.decode(
+      #"{"message_type":"insufficient_audio_activity","error":"x"}"#)
+    #expect(idle == .idleClose)
+    #expect(!idle.isHealthy)
+    #expect(idle.speechEvents.isEmpty)
   }
 
   @Test func unknownAndMalformedAreIgnored() {
