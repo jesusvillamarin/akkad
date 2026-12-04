@@ -12,12 +12,43 @@ Prior art consulted for audio capture (Core Audio process taps)
 
 The approach for capturing a call application's audio with a Core Audio
 process tap and a private aggregate device is informed by these projects.
-No code from them is included yet; if code is copied or adapted, record the
-file and the upstream license text below, and add an attribution header to the
-affected source file.
+When code is copied or adapted, record the file and the upstream license text
+below, and add an attribution header to the affected source file.
 
 - fastrepl/anarlog (CallAudio.swift) - MIT License
 - insidegui/AudioCap - BSD 2-Clause License
+
+------------------------------------------------------------------------------
+fastrepl/anarlog - code adapted in Tools/tap-spike/Sources/main.swift and
+Packages/AkkadKit/Sources/AkkadAudio/AudioProcessList.swift
+------------------------------------------------------------------------------
+
+The audio process listing, the parent-PID lookup (sysctl KERN_PROC_PID) and the
+mono downmix of the tap buffer (tap spike only) are adapted from
+tools/meeting-capture/Sources/CaptureCore/CallAudio.swift
+(https://github.com/fastrepl/anarlog).
+
+MIT License
+
+Copyright (c) 2023-present Fastrepl, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 ------------------------------------------------------------------------------
 Dependencies

@@ -16,8 +16,8 @@ let package = Package(
     // Shared models, settings, Keychain, logging. Depends on nothing.
     .target(name: "AkkadCore"),
     .target(name: "AkkadAudio", dependencies: ["AkkadCore"]),
-    .target(name: "AkkadSpeech", dependencies: ["AkkadCore"]),
-    .target(name: "AkkadTranslation", dependencies: ["AkkadCore"]),
+    .target(name: "AkkadSpeech", dependencies: ["AkkadCore", "AkkadAudio"]),
+    .target(name: "AkkadTranslation", dependencies: ["AkkadCore", "AkkadAssist"]),
     .target(name: "AkkadAssist", dependencies: ["AkkadCore"]),
     // Orchestrates a live session; the only module that sees all the others.
     .target(
@@ -29,9 +29,10 @@ let package = Package(
 
     .testTarget(name: "AkkadCoreTests", dependencies: ["AkkadCore"]),
     .testTarget(name: "AkkadAudioTests", dependencies: ["AkkadAudio"]),
-    .testTarget(name: "AkkadSpeechTests", dependencies: ["AkkadSpeech"]),
-    .testTarget(name: "AkkadTranslationTests", dependencies: ["AkkadTranslation"]),
-    .testTarget(name: "AkkadAssistTests", dependencies: ["AkkadAssist"]),
+    .testTarget(name: "AkkadSpeechTests", dependencies: ["AkkadSpeech", "AkkadAudio"]),
+    .testTarget(
+      name: "AkkadTranslationTests", dependencies: ["AkkadTranslation", "AkkadAssist", "AkkadCore"]),
+    .testTarget(name: "AkkadAssistTests", dependencies: ["AkkadAssist", "AkkadCore"]),
     .testTarget(name: "AkkadSessionTests", dependencies: ["AkkadSession"]),
   ],
   swiftLanguageModes: [.v6]

@@ -1,0 +1,1 @@
+We need to refactor the onboarding flow before the next release. Which part worries you the most? I think the database migration is the riskiest step.

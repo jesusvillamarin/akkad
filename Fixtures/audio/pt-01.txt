@@ -1,0 +1,1 @@
+Precisamos terminar a integração com o sistema de pagamentos. Você pode revisar o código amanhã? Acho que o prazo está muito apertado.
