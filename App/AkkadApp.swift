@@ -1,8 +1,8 @@
 import SwiftUI
 
-/// Menu bar app: no Dock icon (`LSUIElement`), one menu bar item. The floating panel and the
-/// Settings window are AppKit windows owned by `AppModel`, so they can be shown from anywhere
-/// (including the non-activating panel) without the SwiftUI scene environment.
+/// Menu bar app: no Dock icon (`LSUIElement`), one menu bar item. The island and the Settings
+/// window are AppKit windows owned by `AppModel`, so they can be shown from anywhere
+/// (including the non-activating island) without the SwiftUI scene environment.
 @main
 struct AkkadApp: App {
   @State private var model = AppModel()
@@ -32,6 +32,13 @@ private struct MenuContent: View {
       Divider()
       HStack {
         Button("Settings…") { model.showSettings() }
+        Button(model.isIslandVisible ? "Hide Island" : "Show Island") {
+          if model.isIslandVisible {
+            model.hideIsland()
+          } else {
+            model.showIsland()
+          }
+        }
         Spacer()
         Button("Quit Akkad") { Task { await model.quit() } }
       }
@@ -59,8 +66,14 @@ private struct RunningSummary: View {
       )
       .font(.subheadline)
       .foregroundStyle(.secondary)
+      // Which translator runs, so a slower cloud fallback is never silent.
+      if let translation = model.sessionTranslation {
+        Text("Translation: \(translation.label)")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .help(translation.help)
+      }
       HStack {
-        Button("Show Panel") { model.showPanel() }
         Spacer()
         Button("Stop") { Task { await model.stop() } }
           .keyboardShortcut(.defaultAction)

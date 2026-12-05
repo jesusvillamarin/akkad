@@ -108,8 +108,8 @@ struct SetupView: View {
 
   /// The next direction to ask macOS to download: theirs→mine (the transcript) first, then
   /// mine→theirs (the say-it card). Each is asked for at most once per Start click, and after a
-  /// declined download nothing more is asked; `AppModel.start` then uses Claude, and the panel
-  /// says so.
+  /// declined download nothing more is asked; `AppModel.start` then uses Claude, and the menu
+  /// and the island say so.
   private func nextLanguagePack() async -> TranslationSession.Configuration? {
     let pair = model.settings.languagePair
     let missing = await model.languagePacksToDownload()

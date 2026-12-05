@@ -267,7 +267,7 @@ private final class FakeTranslator: Translator {
 /// an older stream by itself, so the session's own turn guard is what is tested.
 private final class FakeAssistant: AssistantProtocol {
   private struct Call {
-    var transcript: [Segment]
+    var context: ConversationContext
     var latestRemoteTurn: String
     var continuation: AsyncStream<AssistResult>.Continuation
   }
@@ -277,13 +277,15 @@ private final class FakeAssistant: AssistantProtocol {
   private let terminated = Mutex<Set<Int>>([])
   private let warmUps = Mutex(0)
 
-  func suggest(transcript: [Segment], latestRemoteTurn: String) async -> AsyncStream<AssistResult> {
+  func suggest(context: ConversationContext, latestRemoteTurn: String) async
+    -> AsyncStream<AssistResult>
+  {
     let (stream, continuation) = AsyncStream.makeStream(
       of: AssistResult.self, bufferingPolicy: .bufferingNewest(1))
     let index = calls.withLock { calls in
       calls.append(
         Call(
-          transcript: transcript, latestRemoteTurn: latestRemoteTurn, continuation: continuation))
+          context: context, latestRemoteTurn: latestRemoteTurn, continuation: continuation))
       return calls.count - 1
     }
     continuation.onTermination = { [weak self] _ in
@@ -310,12 +312,40 @@ private final class FakeAssistant: AssistantProtocol {
   var callCount: Int { calls.withLock { $0.count } }
   // Out-of-range calls read as empty, so a failed count check doesn't crash the run.
   func turnText(call: Int) -> String { self.call(call)?.latestRemoteTurn ?? "" }
-  func transcript(call: Int) -> [String] { self.call(call)?.transcript.map(\.text) ?? [] }
+  func transcript(call: Int) -> [String] { self.call(call)?.context.recent.map(\.text) ?? [] }
+  func context(call: Int) -> ConversationContext? { self.call(call)?.context }
   func yield(_ result: AssistResult, call: Int) { _ = self.call(call)?.continuation.yield(result) }
   func finish(call: Int) { self.call(call)?.continuation.finish() }
 
   private func call(_ index: Int) -> Call? {
     calls.withLock { $0.indices.contains(index) ? $0[index] : nil }
+  }
+}
+
+/// A summarizer the test controls: the summary it reports, the segments it was asked to
+/// absorb, and (when `hangs`) an `absorb` that never returns until cancelled.
+private final class FakeSummarizer: SummarizerProtocol {
+  private let absorbed = Mutex<[[Segment]]>([])
+  private let current: Mutex<String?>
+  private let hangs: Bool
+
+  init(summary: String? = nil, hangs: Bool = false) {
+    current = Mutex(summary)
+    self.hangs = hangs
+  }
+
+  func absorb(_ older: [Segment]) async {
+    absorbed.withLock { $0.append(older) }
+    while hangs, !Task.isCancelled { try? await Task.sleep(for: .seconds(60)) }
+  }
+
+  var summary: String? {
+    get async { current.withLock { $0 } }
+  }
+
+  var absorbCount: Int { absorbed.withLock { $0.count } }
+  func absorbedTexts(call: Int) -> [String] {
+    absorbed.withLock { $0.indices.contains(call) ? $0[call].map(\.text) : [] }
   }
 }
 
@@ -343,6 +373,7 @@ private struct Harness {
     mic: FakeCapture = FakeCapture(),
     remoteSTT: FakeSTT = FakeSTT(),
     micSTT: FakeSTT = FakeSTT(commitsWhenAudioEnds: true),
+    summarizer: SummarizerProtocol? = nil,
     latency: LatencyLog? = nil
   ) {
     self.mic = mic
@@ -354,7 +385,7 @@ private struct Harness {
     session = Session(
       pair: LanguagePair(theirs: english, mine: spanish), remote: remote, mic: mic,
       remoteSTT: remoteSTT, micSTT: micSTT, translator: translator, assistant: assistant,
-      latency: latency, state: state, clock: clock.sessionClock)
+      summarizer: summarizer, latency: latency, state: state, clock: clock.sessionClock)
   }
 
   func loudChunk() -> AudioChunk {
@@ -417,6 +448,17 @@ private func settle() async {
   try? await Task.sleep(for: .milliseconds(5))
 }
 
+/// Blocks the calling thread (here the main actor) without suspending.
+private func blockThisThread(for seconds: Double) {
+  Thread.sleep(forTimeInterval: seconds)
+}
+
+private func line(
+  _ speaker: Speaker, _ text: String, spokenAt: ContinuousClock.Instant = .now
+) -> TranscriptLine {
+  TranscriptLine(speaker: speaker, original: text, spokenAt: spokenAt)
+}
+
 private func suggestions(_ texts: String...) -> AssistResult {
   AssistResult(
     terms: [TermNote(term: texts[0], explanation: "term")],
@@ -469,25 +511,6 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(await eventually { h.state.pendingRemoteText == "Hi." })
   }
 
-  @Test func providerTurnEndAsksTheAssistantOnceWithTheTurnText() async throws {
-    let h = Harness()
-    let assistant = try #require(h.assistant)
-    try await h.session.start()
-    await h.speak()
-
-    h.remoteSTT.send(.partial("We need to refactor the onboarding. Can you"))
-    h.remoteSTT.send(.committed("We need to refactor the onboarding. Can you help?"))
-    h.remoteSTT.send(.turnEnded)
-    #expect(await eventually { assistant.callCount == 1 })
-    #expect(
-      assistant.turnText(call: 0) == "We need to refactor the onboarding. Can you help?")
-
-    // The pause detector's own end of turn (1.5 s of padded silence) comes later: no 2nd call.
-    await h.beQuiet(steps: 16)
-    await settle()
-    #expect(assistant.callCount == 1)
-  }
-
   @Test func silenceEndsTheTurnWhenTheProviderDoesNot() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
@@ -497,58 +520,46 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
 
     // The capture goes quiet; padding feeds the detector: pause at 700 ms, turn end at 1.5 s.
-    // The pause already asks for suggestions (early); the turn end, with no new text, keeps
-    // that request.
-    await h.beQuiet(steps: 7)
+    await h.beQuiet(steps: 15)
     #expect(await eventually { h.remoteLines == ["Where do we start"] })
-    #expect(await eventually { assistant.callCount == 1 })
-    #expect(assistant.turnText(call: 0) == "Where do we start")
-    await h.beQuiet(steps: 8)
-    await settle()
-    #expect(assistant.callCount == 1)
-    #expect(!assistant.isTerminated(call: 0))
 
     // The provider's late commit (punctuated, a word longer) and turn end belong to the
-    // turn that already ended: the extra word is shown, but no second suggestion request.
+    // turn that already ended: the extra word is shown.
     h.remoteSTT.send(.committed("Where do we start now?"))
     h.remoteSTT.send(.turnEnded)
     #expect(await eventually { h.remoteLines == ["Where do we start", "now?"] })
     await settle()
-    #expect(assistant.callCount == 1)
+    #expect(assistant.callCount == 0)
   }
 
   @Test func speechAfterASilentTurnEndStartsTheNextTurn() async throws {
     let h = Harness()
-    let assistant = try #require(h.assistant)
     try await h.session.start()
     await h.speak()
     h.remoteSTT.send(.partial("Where do we start"))
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
     await h.beQuiet(steps: 15)
-    #expect(await eventually { assistant.callCount == 1 })
+    #expect(await eventually { h.remoteLines == ["Where do we start"] })
 
     // The speaker goes on with the same (still uncommitted) utterance.
     await h.speak()
     h.remoteSTT.send(.committed("Where do we start and when?"))
     h.remoteSTT.send(.turnEnded)
-    #expect(await eventually { assistant.callCount == 2 })
-    #expect(assistant.turnText(call: 1) == "and when?")
+    #expect(await eventually { h.remoteLines == ["Where do we start", "and when?"] })
   }
 
-  @Test func aLateCommitAfterASilentTurnEndAsksAtOnce() async throws {
+  @Test func aLateCommitAfterASilentTurnEndIsAnotherLine() async throws {
     let h = Harness()
-    let assistant = try #require(h.assistant)
     try await h.session.start()
     // A provider with no partials and no turn signal (like Apple's) commits after the
     // detector already saw the end of the turn.
     await h.speak()
     await h.beQuiet(steps: 15)
     await settle()
-    #expect(assistant.callCount == 0)
+    #expect(h.remoteLines.isEmpty)
 
     h.remoteSTT.send(.committed("Where are you?"))
-    #expect(await eventually { assistant.callCount == 1 })
-    #expect(assistant.turnText(call: 0) == "Where are you?")
+    #expect(await eventually { h.remoteLines == ["Where are you?"] })
   }
 
   @Test func aStoppedSessionCanStartAgain() async throws {
@@ -577,6 +588,106 @@ private func suggestions(_ texts: String...) -> AssistResult {
     // The capture's status stream ended with the first run (one capture per session), so a
     // restarted session no longer hears capture status.
     #expect(h.remote.isStatusFinished)
+  }
+
+  @Test func levelsFollowEachLaneAndResetOnStop() async throws {
+    let h = Harness()
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+
+    h.remote.send(h.loudChunk())
+    #expect(await eventually { h.state.remoteLevel > 0.9 })
+    #expect(h.state.micLevel == 0)
+    h.mic.send(h.loudChunk())
+    #expect(await eventually { h.state.micLevel > 0.9 })
+
+    // Silence (padding) pulls the remote level down again.
+    h.clock.advance(by: .milliseconds(200))
+    #expect(await eventually { h.state.remoteLevel < 0.9 })
+
+    await h.session.stop()
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+    await settle()
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+  }
+
+  @Test func noLevelIsWrittenForAStaleRunOrAfterStop() async throws {
+    let h = Harness()
+    try await h.session.start()
+    // A level of an older run (a start before this one) is ignored while running...
+    h.session.publishLevel(0.9, lane: .remote, run: 0)
+    h.session.publishLevel(0.9, lane: .mic, run: 0)
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+
+    // ...and one still in flight when the session stops never lands.
+    h.remote.send(h.loudChunk())
+    h.mic.send(h.loudChunk())
+    await h.session.stop()
+    await settle()
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+    for run in 0...3 {
+      h.session.publishLevel(0.9, lane: .remote, run: run)
+      h.session.publishLevel(0.9, lane: .mic, run: run)
+    }
+    #expect(h.state.remoteLevel == 0)
+    #expect(h.state.micLevel == 0)
+  }
+
+  @Test func noMicLevelIsWrittenAfterTheMicCaptureEnded() async throws {
+    let h = Harness()
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    await h.mic.stop()
+    #expect(await eventually { !h.state.isMicAvailable })
+    // A level still buffered for the mic lane lands after the reset to 0: it is dropped,
+    // while the remote lane of the same run keeps publishing.
+    for run in 0...3 {
+      h.session.publishLevel(0.9, lane: .mic, run: run)
+      h.session.publishLevel(0.9, lane: .remote, run: run)
+    }
+    #expect(h.state.micLevel == 0)
+    #expect(h.state.remoteLevel == 0.9)
+  }
+
+  @Test func audioReachesTheSTTWhileTheMainActorIsBusy() async throws {
+    // The pumps never wait for the main actor (a stalled UI must not delay the audio).
+    let h = Harness()
+    try await h.session.start()
+    for _ in 0..<50 { h.remote.send(h.loudChunk()) }
+    // Block the main actor, without suspending, for much longer than the pump needs.
+    blockThisThread(for: 0.5)
+    #expect(h.remoteSTT.chunks(run: 0).count >= 50)
+  }
+
+  @Test func audioReachesTheSTTAcrossPausesWhileTheMainActorIsBusy() async throws {
+    // Pause events are handed to the main actor without the pump waiting for it.
+    let h = Harness()
+    try await h.session.start()
+    func quietChunk() -> AudioChunk {
+      AudioChunk(samples: [Int16](repeating: 0, count: 1600), sampleRate: 16_000, time: h.clock.now)
+    }
+    // Three rounds of speech, a pause (700 ms), a turn end (1.5 s), then speech again.
+    var sent = 0
+    for _ in 0..<3 {
+      h.remote.send(h.loudChunk())
+      for _ in 0..<16 { h.remote.send(quietChunk()) }
+      sent += 17
+    }
+    h.remote.send(h.loudChunk())
+    sent += 1
+    // Block the main actor, without suspending, for much longer than the pump needs.
+    blockThisThread(for: 0.5)
+    #expect(h.remoteSTT.chunks(run: 0).count >= sent)
+
+    // The session keeps working once the main actor is free.
+    h.remoteSTT.send(.committed("Still talking."))
+    #expect(await eventually { h.remoteLines == ["Still talking."] })
   }
 
   @Test func paddingFollowsElapsedTimeDespiteTickJitter() async throws {
@@ -788,60 +899,30 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(h.state.isMicAvailable)
   }
 
-  // MARK: Early suggestions (at the 700 ms pause)
+  // MARK: Suggestions on demand
 
-  @Test func aBreathOrNoiseDoesNotCancelTheEarlyRequest() async throws {
+  @Test func turnEndSendsNoSuggestionRequest() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
     await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Here"), call: 0)
-    #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
-
-    // A loud chunk with no words (a breath, a keyboard), another pause, then the turn end.
-    await h.speak()
-    await h.beQuiet(steps: 15)
+    h.remoteSTT.send(.partial("We need to refactor the onboarding. Can you"))
+    h.remoteSTT.send(.committed("We need to refactor the onboarding. Can you help?"))
+    h.remoteSTT.send(.turnEnded)
+    #expect(
+      await eventually {
+        h.remoteLines.joined(separator: " ")
+          == "We need to refactor the onboarding. Can you help?"
+      })
+    // A pause and the detector's own turn end (1.5 s of padded silence) ask nothing either.
+    await h.beQuiet(steps: 16)
     await settle()
-    #expect(assistant.callCount == 1)
-    #expect(!assistant.isTerminated(call: 0))
-    #expect(h.state.suggestions.map(\.text) == ["Here"])
-  }
-
-  @Test func newWordsAfterThePauseCancelTheEarlyRequest() async throws {
-    let h = Harness()
-    let assistant = try #require(h.assistant)
-    try await h.session.start()
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Here"), call: 0)
-    #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
-
-    // Speech alone changes nothing; their next words answer an unfinished question.
-    await h.speak()
-    await settle()
-    #expect(!assistant.isTerminated(call: 0))
-    h.remoteSTT.send(.partial("Where do we start and when"))
-    #expect(await eventually { assistant.isTerminated(call: 0) })
+    #expect(assistant.callCount == 0)
     #expect(h.state.suggestions.isEmpty)
-    #expect(h.state.terms.isEmpty)
-    assistant.yield(suggestions("Stale"), call: 0)
-
-    h.remoteSTT.send(.committed("Where do we start and when?"))
-    h.remoteSTT.send(.turnEnded)
-    #expect(await eventually { assistant.callCount == 2 })
-    #expect(assistant.turnText(call: 1) == "Where do we start and when?")
-    await settle()
-    #expect(h.state.suggestions.isEmpty)
+    #expect(!h.state.isSuggesting)
   }
 
-  @Test func anotherEarlyRequestNeedsThreeNewWordsOrASentenceEnd() async throws {
+  @Test func aPauseSendsNoSuggestionRequest() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
@@ -849,141 +930,366 @@ private func suggestions(_ texts: String...) -> AssistResult {
     h.remoteSTT.send(.partial("Where do we start"))
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
     await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-
-    // One new word, then a pause: not worth another request.
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start and"))
-    #expect(await eventually { assistant.isTerminated(call: 0) })
-    await h.beQuiet(steps: 7)
+    #expect(await eventually { h.remoteLines == ["Where do we start"] })
     await settle()
-    #expect(assistant.callCount == 1)
+    #expect(assistant.callCount == 0)
+  }
 
-    // Three more words since the last request: ask again.
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start and then we"))
-    #expect(await eventually { h.state.pendingRemoteText == "then we" })
-    await h.beQuiet(steps: 7)
+  @Test func requestSuggestionsAnswersLatestRemoteTurn() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [
+      line(.remote, "A."), line(.me, "B."), line(.remote, "C."), line(.remote, "D."),
+    ]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.turnText(call: 0) == "C. D.")
+    #expect(assistant.transcript(call: 0) == ["A.", "B."])
+  }
+
+  // MARK: Conversation context
+
+  @Test func suggestionUsesSummaryAndRecentWindow() async throws {
+    let summarizer = FakeSummarizer(summary: "They plan a trip.")
+    let h = Harness(summarizer: summarizer)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    let now = h.clock.now
+    h.state.lines = [
+      line(.remote, "Ancient.", spokenAt: now - .seconds(900)),
+      line(.me, "Old.", spokenAt: now - .seconds(301)),
+      line(.remote, "Edge.", spokenAt: now - .seconds(299)),
+      line(.me, "Recent.", spokenAt: now - .seconds(60)),
+      line(.remote, "Question?", spokenAt: now - .seconds(5)),
+    ]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    let context = try #require(assistant.context(call: 0))
+    #expect(context.recent.map(\.text) == ["Edge.", "Recent."])
+    #expect(context.recent.map(\.speaker) == [.remote, .me])
+    #expect(context.recent.first?.startedAt == now - .seconds(299))
+    #expect(context.summary == "They plan a trip.")
+    #expect(assistant.turnText(call: 0) == "Question?")
+  }
+
+  @Test func suggestionWithoutASummarizerHasNoSummary() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Hello?")]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.context(call: 0)?.summary == nil)
+  }
+
+  @Test func suggestionDoesNotWaitForSlowSummarizer() async throws {
+    let summarizer = FakeSummarizer(hangs: true)
+    let h = Harness(summarizer: summarizer)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    let now = h.clock.now
+    h.state.lines = [
+      line(.me, "Long ago.", spokenAt: now - .seconds(600)),
+      line(.remote, "Now?", spokenAt: now),
+    ]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.context(call: 0)?.summary == nil)
+    #expect(assistant.context(call: 0)?.recent.map(\.text) == [])
+    // The request still started the absorb of the older line, in the background.
+    #expect(await eventually { summarizer.absorbCount == 1 })
+    #expect(summarizer.absorbedTexts(call: 0) == ["Long ago."])
+  }
+
+  @Test func aSuggestionRequestAbsorbsOnlyWhenNothingIsInFlight() async throws {
+    let summarizer = FakeSummarizer(hangs: true)
+    let h = Harness(summarizer: summarizer)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [
+      line(.me, "Long ago.", spokenAt: h.clock.now - .seconds(600)),
+      line(.remote, "Now?"),
+    ]
+    h.session.requestSuggestions()
+    #expect(await eventually { summarizer.absorbCount == 1 && assistant.callCount == 1 })
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 2 })
-    #expect(assistant.turnText(call: 1) == "Where do we start and then we")
-
-    // One word that ends a sentence: ask again.
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start and then we go?"))
-    #expect(await eventually { h.state.pendingRemoteText == "go?" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 3 })
-    #expect(assistant.turnText(call: 2) == "Where do we start and then we go?")
+    await settle()
+    #expect(summarizer.absorbCount == 1)
   }
 
-  @Test func earlyRequestsAreCappedAtThreePerTurn() async throws {
+  @Test func aRequestWithNothingOlderDoesNotCallTheSummarizer() async throws {
+    let summarizer = FakeSummarizer()
+    let h = Harness(summarizer: summarizer)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Hi."), line(.me, "Hello."), line(.remote, "Ready?")]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    await settle()
+    #expect(summarizer.absorbCount == 0)
+  }
+
+  @Test func backgroundSummaryRunsEveryTwoMinutes() async throws {
+    let summarizer = FakeSummarizer(summary: "S")
+    let h = Harness(summarizer: summarizer)
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    #expect(h.clock.tickerCount == 4)  // Remote padding, mic padding, segmenter, summary.
+    h.state.lines = [
+      line(.remote, "Old one.", spokenAt: h.clock.now - .seconds(200)),
+      line(.me, "Old two.", spokenAt: h.clock.now - .seconds(190)),
+    ]
+    h.clock.advance(by: .seconds(120))
+    #expect(await eventually { summarizer.absorbCount == 1 })
+    // The lines were 320 and 310 s old at the tick, so both are older than the window.
+    #expect(summarizer.absorbedTexts(call: 0) == ["Old one.", "Old two."])
+    h.state.lines.append(line(.remote, "Fresh.", spokenAt: h.clock.now))
+    h.clock.advance(by: .seconds(120))
+    #expect(await eventually { summarizer.absorbCount == 2 })
+    #expect(summarizer.absorbedTexts(call: 1) == ["Old one.", "Old two."])
+  }
+
+  @Test func aTickAfterStopOrFromAnotherRunAbsorbsNothing() async throws {
+    let summarizer = FakeSummarizer(summary: "S")
+    let h = Harness(summarizer: summarizer)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Old.", spokenAt: h.clock.now - .seconds(1000))]
+    // A tick of another run (a buffered tick of an earlier run) is ignored.
+    h.session.absorbOlderLines(run: 99)
+    await settle()
+    #expect(summarizer.absorbCount == 0)
+
+    await h.session.stop()
+    // The tick stream keeps its newest tick, so one can still arrive after the stop.
+    for run in 0...3 { h.session.absorbOlderLines(run: run) }
+    await settle()
+    #expect(summarizer.absorbCount == 0)
+  }
+
+  @Test func aLineAgingOutOfTheWindowIsInTheSummaryFirst() async throws {
+    let summarizer = FakeSummarizer(summary: "S")
+    let h = Harness(summarizer: summarizer)
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    h.state.lines = [
+      line(.remote, "Aged.", spokenAt: h.clock.now - .seconds(80)),
+      line(.me, "Reply.", spokenAt: h.clock.now - .seconds(70)),
+    ]
+    h.clock.advance(by: .seconds(120))  // The tick: both lines are 200 and 190 s old.
+    #expect(await eventually { summarizer.absorbCount == 1 })
+    #expect(summarizer.absorbedTexts(call: 0) == ["Aged.", "Reply."])
+
+    h.state.lines.append(line(.remote, "Question?", spokenAt: h.clock.now))
+    h.clock.advance(by: .seconds(120))  // The next tick; the press follows: 320 s old.
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    let context = try #require(assistant.context(call: 0))
+    #expect(context.recent.isEmpty)  // Out of the window...
+    #expect(context.summary == "S")  // ...and already in the summary.
+  }
+
+  @Test func theBackgroundSummarySkipsATickWhileOneIsInFlight() async throws {
+    let summarizer = FakeSummarizer(hangs: true)
+    let h = Harness(summarizer: summarizer)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Old.", spokenAt: h.clock.now - .seconds(1000))]
+    h.clock.advance(by: .seconds(120))
+    #expect(await eventually { summarizer.absorbCount == 1 })
+    h.clock.advance(by: .seconds(120))
+    await settle()
+    #expect(summarizer.absorbCount == 1)
+  }
+
+  @Test func stopEndsTheSummaryTimerAndFreesAStuckAbsorb() async throws {
+    let summarizer = FakeSummarizer(hangs: true)
+    let h = Harness(summarizer: summarizer)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Old.", spokenAt: h.clock.now - .seconds(1000))]
+    h.clock.advance(by: .seconds(120))
+    #expect(await eventually { summarizer.absorbCount == 1 })
+
+    await h.session.stop()
+    #expect(await eventually { h.clock.tickerCount == 0 })
+    h.clock.advance(by: .seconds(240))
+    await settle()
+    #expect(summarizer.absorbCount == 1)
+  }
+
+  @Test func theSummaryNeverTouchesTheSessionState() async throws {
+    let summarizer = FakeSummarizer(summary: "S")
+    let h = Harness(summarizer: summarizer)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Old.", spokenAt: h.clock.now - .seconds(1000))]
+    let before = h.state.lines
+    h.clock.advance(by: .seconds(120))
+    #expect(await eventually { summarizer.absorbCount == 1 })
+    await settle()
+    #expect(h.state.lines == before)
+    #expect(h.state.assistantNotice == nil)
+    #expect(!h.state.isSuggesting)
+  }
+
+  @Test func theTurnIncludesPendingRemoteText() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
-    let parts = ["One two three", "four five six", "seven eight nine", "ten eleven twelve"]
-    var utterance = ""
-    for part in parts {
-      utterance = utterance.isEmpty ? part : "\(utterance) \(part)"
-      await h.speak()
-      h.remoteSTT.send(.partial(utterance))
-      #expect(await eventually { h.state.pendingRemoteText == part })
-      await h.beQuiet(steps: 7)
-      await settle()
-    }
-    #expect(assistant.callCount == 3)
-
-    // The turn end still asks about the whole turn.
-    await h.beQuiet(steps: 8)
-    #expect(await eventually { assistant.callCount == 4 })
-    #expect(assistant.turnText(call: 3) == utterance)
-
-    // The cap is per turn.
+    h.state.lines = [line(.remote, "A."), line(.me, "B."), line(.remote, "C.")]
     await h.speak()
-    h.remoteSTT.send(.committed(utterance))
-    h.remoteSTT.send(.partial("Next question"))
-    #expect(await eventually { h.state.pendingRemoteText == "Next question" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 5 })
-    #expect(assistant.turnText(call: 4) == "Next question")
+    h.remoteSTT.send(.partial("And then"))
+    #expect(await eventually { h.state.pendingRemoteText == "And then" })
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.turnText(call: 0) == "C. And then")
+    #expect(assistant.transcript(call: 0) == ["A.", "B."])
   }
 
-  @Test func aTurnEndWithNoNewTextKeepsTheEarlyRequest() async throws {
+  @Test func pendingTextAfterTheUsersLineIsTheTurn() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
+    h.state.lines = [line(.remote, "A."), line(.me, "B.")]
     await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
+    h.remoteSTT.send(.partial("And you"))
+    #expect(await eventually { h.state.pendingRemoteText == "And you" })
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.turnText(call: 0) == "And you")
+    #expect(assistant.transcript(call: 0) == ["A.", "B."])
+  }
+
+  @Test func theLastRemoteLineIsTheTurnWhenTheUserSpokeLast() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "A."), line(.me, "B."), line(.remote, "C."), line(.me, "D.")]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    #expect(assistant.turnText(call: 0) == "C.")
+    #expect(assistant.transcript(call: 0) == ["A.", "B."])
+  }
+
+  @Test func isSuggestingTrueUntilStreamEnds() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Where do we start?")]
+    #expect(!h.state.isSuggesting)
+    h.session.requestSuggestions()
+    #expect(h.state.isSuggesting)
     #expect(await eventually { assistant.callCount == 1 })
 
-    // The provider's commit only adds punctuation, then ends the turn.
-    h.remoteSTT.send(.committed("Where do we start?"))
-    h.remoteSTT.send(.turnEnded)
-    await settle()
-    #expect(assistant.callCount == 1)
     assistant.yield(suggestions("Here"), call: 0)
     #expect(await eventually { h.state.suggestions.map(\.text) == ["Here"] })
+    #expect(h.state.isSuggesting)
 
-    // The next turn's words don't cancel the turn's (adopted) request.
-    await h.speak()
-    h.remoteSTT.send(.partial("Next"))
-    #expect(await eventually { h.state.pendingRemoteText == "Next" })
-    await settle()
-    #expect(!assistant.isTerminated(call: 0))
-    #expect(h.state.suggestions.map(\.text) == ["Here"])
-  }
-
-  @Test func newTextAfterThePauseAsksAgain() async throws {
-    let h = Harness()
-    let assistant = try #require(h.assistant)
-    try await h.session.start()
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-
-    h.remoteSTT.send(.committed("Where do we start now?"))
-    h.remoteSTT.send(.turnEnded)
-    #expect(await eventually { assistant.callCount == 2 })
-    #expect(assistant.turnText(call: 1) == "Where do we start now?")
-    #expect(await eventually { assistant.isTerminated(call: 0) })
-  }
-
-  @Test func aFailedEarlyRequestIsRetriedAtTurnEnd() async throws {
-    let h = Harness()
-    let assistant = try #require(h.assistant)
-    try await h.session.start()
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.setFailure(.network(code: nil))
     assistant.finish(call: 0)
-    #expect(await eventually { h.state.assistantNotice != nil })
-
-    assistant.setFailure(nil)
-    await h.beQuiet(steps: 8)
-    #expect(await eventually { assistant.callCount == 2 })
-    #expect(assistant.turnText(call: 1) == "Where do we start")
+    #expect(await eventually { !h.state.isSuggesting })
+    #expect(h.state.suggestions.map(\.text) == ["Here"])
   }
 
-  @Test func aPauseWithNothingSaidLeavesSuggestionsAlone() async throws {
+  @Test func requestWithNoRemoteLinesShowsNotice() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.me, "Hello?")]
+    h.session.requestSuggestions()
+    await settle()
+    #expect(assistant.callCount == 0)
+    #expect(h.state.assistantNotice == "Nothing to answer yet")
+    #expect(!h.state.isSuggesting)
+
+    // A real request takes the notice away.
+    h.state.lines.append(line(.remote, "Hi."))
+    h.session.requestSuggestions()
+    #expect(h.state.assistantNotice == nil)
+    #expect(await eventually { assistant.callCount == 1 })
+  }
+
+  @Test func secondRequestSupersedesFirst() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Where do we start?")]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("First"), call: 0)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["First"] })
+
+    // The first stream stays open. The second request clears what the first showed.
+    h.session.requestSuggestions()
+    #expect(h.state.suggestions.isEmpty && h.state.terms.isEmpty)
+    #expect(await eventually { assistant.callCount == 2 })
+    #expect(await eventually { assistant.isTerminated(call: 0) })
+
+    assistant.yield(suggestions("Stale one", "Stale two"), call: 0)
+    await settle()
+    #expect(h.state.suggestions.isEmpty)
+    assistant.yield(suggestions("Second"), call: 1)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["Second"] })
+
+    // The first stream ending late doesn't end the second request.
+    assistant.finish(call: 0)
+    await settle()
+    #expect(h.state.isSuggesting)
+    assistant.finish(call: 1)
+    #expect(await eventually { !h.state.isSuggesting })
+    #expect(h.state.suggestions.map(\.text) == ["Second"])
+  }
+
+  @Test func stopDuringSuggestionWritesNothing() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    try await h.session.start()
+    h.state.lines = [line(.remote, "Where do we start?")]
+    h.session.requestSuggestions()
+    #expect(await eventually { assistant.callCount == 1 })
+    assistant.yield(suggestions("Before"), call: 0)
+    #expect(await eventually { h.state.suggestions.map(\.text) == ["Before"] })
+
+    await h.session.stop()
+    #expect(!h.state.isSuggesting)
+    assistant.yield(suggestions("After"), call: 0)
+    assistant.finish(call: 0)
+    await settle()
+    #expect(h.state.suggestions.map(\.text) == ["Before"])
+    #expect(!h.state.isSuggesting)
+  }
+
+  @Test func aRequestWhileStoppedDoesNothing() async throws {
+    let h = Harness()
+    let assistant = try #require(h.assistant)
+    h.state.lines = [line(.remote, "Where do we start?")]
+    h.session.requestSuggestions()
+    await settle()
+    #expect(assistant.callCount == 0)
+    #expect(!h.state.isSuggesting)
+    #expect(h.state.assistantNotice == nil)
+  }
+
+  @Test func newSpeechLeavesShownSuggestionsAlone() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
     h.remoteTurn("How long will it take?")
+    #expect(await eventually { h.remoteLines == ["How long will it take?"] })
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
     assistant.yield(suggestions("A week"), call: 0)
     #expect(await eventually { !h.state.suggestions.isEmpty })
-    // Their speech, then silence: the turn already ended, so the pause asks nothing.
+
+    // They talk on: new words, a pause and a turn end don't touch the shown replies.
     await h.speak()
-    await h.beQuiet(steps: 7)
+    h.remoteSTT.send(.partial("And the budget"))
+    #expect(await eventually { h.state.pendingRemoteText == "And the budget" })
+    await h.beQuiet(steps: 16)
     await settle()
     #expect(assistant.callCount == 1)
+    #expect(!assistant.isTerminated(call: 0))
     #expect(h.state.suggestions.map(\.text) == ["A week"])
+    #expect(h.state.terms.map(\.term) == ["A week"])
   }
 
   @Test func typedSayItWinsOverDictationInProgress() async throws {
@@ -1296,61 +1602,35 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(h.remoteLines == ["Where do we start"])
   }
 
-  @Test func onlyTheLatestTurnsSuggestionsAreShown() async throws {
-    let h = Harness()
-    let assistant = try #require(h.assistant)
-    try await h.session.start()
-
-    h.remoteTurn("First question?")
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Answer one"), call: 0)
-    #expect(await eventually { h.state.suggestions.map(\.text) == ["Answer one"] })
-
-    h.remoteTurn("Second question?")
-    #expect(await eventually { assistant.callCount == 2 })
-    #expect(await eventually { h.state.suggestions.isEmpty && h.state.terms.isEmpty })
-    #expect(assistant.turnText(call: 1) == "Second question?")
-    #expect(assistant.transcript(call: 1) == ["First question?"])
-
-    assistant.yield(suggestions("Stale one", "Stale two"), call: 0)
-    await settle()
-    #expect(h.state.suggestions.isEmpty)
-
-    assistant.yield(suggestions("Answer two"), call: 1)
-    #expect(await eventually { h.state.suggestions.map(\.text) == ["Answer two"] })
-    #expect(h.state.terms.map(\.term) == ["Answer two"])
-
-    assistant.yield(suggestions("Stale three"), call: 0)
-    assistant.finish(call: 0)
-    await settle()
-    #expect(h.state.suggestions.map(\.text) == ["Answer two"])
-  }
-
   @Test func assistantFailureShowsANotice() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
+    h.state.lines = [line(.remote, "Hello?")]
 
     assistant.setFailure(.http(status: 401, type: "authentication_error", message: nil))
-    h.remoteTurn("Hello?")
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
     assistant.finish(call: 0)
     #expect(await eventually { h.state.assistantNotice == "Check your Anthropic key" })
+    #expect(!h.state.isSuggesting)
 
     assistant.setFailure(nil)
-    h.remoteTurn("Are you there?")
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 2 })
-    #expect(await eventually { h.state.assistantNotice == nil })
+    #expect(h.state.assistantNotice == nil)
     assistant.setFailure(.network(code: nil))
     assistant.finish(call: 1)
     #expect(await eventually { h.state.assistantNotice == "Assistant busy, try again" })
+    #expect(!h.state.isSuggesting)
   }
 
   @Test func refusalClearsSuggestions() async throws {
     let h = Harness()
     let assistant = try #require(h.assistant)
     try await h.session.start()
-    h.remoteTurn("Tell me something.")
+    h.state.lines = [line(.remote, "Tell me something.")]
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
     assistant.yield(suggestions("Sure"), call: 0)
     #expect(await eventually { !h.state.suggestions.isEmpty })
@@ -1359,7 +1639,7 @@ private func suggestions(_ texts: String...) -> AssistResult {
     assistant.yield(AssistResult(), call: 0)
     assistant.finish(call: 0)
     #expect(await eventually { h.state.suggestions.isEmpty && h.state.terms.isEmpty })
-    await settle()
+    #expect(await eventually { !h.state.isSuggesting })
     #expect(h.state.assistantNotice == nil)
   }
 
@@ -1530,7 +1810,8 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(
       h.state.lines.last
         == TranscriptLine(
-          id: h.state.lines.last!.id, speaker: .me, original: "Sounds good", translation: nil))
+          id: h.state.lines.last!.id, speaker: .me, original: "Sounds good", translation: nil,
+          spokenAt: h.state.lines.last!.spokenAt))
 
     await h.session.beginSayIt()
     #expect(await eventually { h.micSTT.runCount == 2 })
@@ -1575,6 +1856,8 @@ private func suggestions(_ texts: String...) -> AssistResult {
     let assistant = try #require(h.assistant)
     try await h.session.start()
     h.remoteTurn("How long will it take?")
+    #expect(await eventually { h.state.lines.first?.translation != nil })
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
     assistant.yield(suggestions("A week"), call: 0)
     #expect(await eventually { !h.state.suggestions.isEmpty })
@@ -1639,47 +1922,38 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(stat == LatencyStat(p50: .zero, p90: .zero, count: 1))
   }
 
-  @Test func anAdoptedEarlyRequestIsTimedFromItsFirstResult() async throws {
+  @Test func suggestionLatencyIsTimedFromTheRequest() async throws {
     let latency = LatencyLog()
     let h = Harness(latency: latency)
     let assistant = try #require(h.assistant)
     try await h.session.start()
-    // Speech ends at t0 + 100 ms (one 100 ms chunk); the pause at t0 + 700 ms asks early and
-    // the first result arrives then.
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
+    h.state.lines = [line(.remote, "Where do we start?")]
+    // The press is the start; the first result comes 400 ms later.
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
+    h.clock.advance(by: .milliseconds(400))
     assistant.yield(suggestions("Here"), call: 0)
     #expect(await eventually { !h.state.suggestions.isEmpty })
-    // A breath and a second pause add no words: they don't move the turn's speech end.
-    await h.speak()
-    await h.beQuiet(steps: 15)
-    await settle()
-    #expect(assistant.callCount == 1)
+    // Later results of the same request don't add samples.
+    h.clock.advance(by: .milliseconds(300))
+    assistant.yield(suggestions("Here", "There"), call: 0)
+    #expect(await eventually { h.state.suggestions.count == 2 })
     let stat = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
-    #expect(stat == LatencyStat(p50: .milliseconds(600), p90: .milliseconds(600), count: 1))
+    #expect(stat == LatencyStat(p50: .milliseconds(400), p90: .milliseconds(400), count: 1))
   }
 
-  @Test func aCancelledEarlyRequestIsNotTimed() async throws {
+  @Test func aSupersededRequestIsNotTimed() async throws {
     let latency = LatencyLog()
     let h = Harness(latency: latency)
     let assistant = try #require(h.assistant)
     try await h.session.start()
-    await h.speak()
-    h.remoteSTT.send(.partial("Where do we start"))
-    #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
-    await h.beQuiet(steps: 7)
+    h.state.lines = [line(.remote, "Where do we start?")]
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Here"), call: 0)
-    #expect(await eventually { !h.state.suggestions.isEmpty })
-    await h.speak()
-    h.remoteSTT.send(.committed("Where do we start and when?"))
-    h.remoteSTT.send(.turnEnded)
+    h.session.requestSuggestions()
     #expect(await eventually { assistant.callCount == 2 })
-    // The turn's own request hasn't answered yet: no suggestion latency for this turn.
-    _ = await waitForStat(.committed, count: 1, in: latency)
+    // The first request's late result is dropped and not timed.
+    assistant.yield(suggestions("Stale"), call: 0)
     await settle()
     #expect(await latency.summary()[.firstSuggestionToken] == nil)
     assistant.yield(suggestions("Soon"), call: 1)
@@ -1689,41 +1963,36 @@ private func suggestions(_ texts: String...) -> AssistResult {
   @Test func aCoughAfterTheTurnEndedDoesNotMoveThatTurnsSpeechEnd() async throws {
     let latency = LatencyLog()
     let h = Harness(latency: latency)
-    let assistant = try #require(h.assistant)
     try await h.session.start()
     await h.speak()
     h.remoteSTT.send(.partial("Where do we start"))
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
     await h.beQuiet(steps: 15)
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Here"), call: 0)
-    _ = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
-    // Speech ended at t0 + 100 ms; the first result came at the turn end, t0 + 1.5 s.
+    #expect(await eventually { h.remoteLines == ["Where do we start"] })
+    // The provider's late commit belongs to the turn that ended. Speech ended at t0 + 100 ms;
+    // the commit came at the turn end, t0 + 1.5 s.
+    h.remoteSTT.send(.committed("Where do we start?"))
     let first = LatencyStat(p50: .milliseconds(1400), p90: .milliseconds(1400), count: 1)
-    #expect(await latency.summary()[.firstSuggestionToken] == first)
+    #expect(await waitForStat(.committed, toBe: first, in: latency) == first)
     // A cough and a pause after the turn ended, with no words.
     await h.speak()
     await h.beQuiet(steps: 7)
     await settle()
-    #expect(await latency.summary()[.firstSuggestionToken] == first)
+    #expect(await latency.summary()[.committed] == first)
   }
 
   @Test func providerTurnEndsBeforeThePauseAreTimedFromTheAudio() async throws {
     let latency = LatencyLog()
     let h = Harness(latency: latency)
-    let assistant = try #require(h.assistant)
     try await h.session.start()
     // Turn 1: speech ends at t0 + 100 ms; the provider commits and ends the turn at t0 +
     // 300 ms, before the audio pause (t0 + 700 ms), which still belongs to turn 1.
     await h.speak()
     await h.beQuiet(steps: 3)
     h.remoteTurn("Hello there.")
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Hi"), call: 0)
-    #expect(await eventually { !h.state.suggestions.isEmpty })
+    #expect(await eventually { h.remoteLines == ["Hello there."] })
     await h.beQuiet(steps: 4)
     let first = LatencyStat(p50: .milliseconds(200), p90: .milliseconds(200), count: 1)
-    #expect(await waitForStat(.firstSuggestionToken, toBe: first, in: latency) == first)
     #expect(await waitForStat(.committed, toBe: first, in: latency) == first)
 
     // Long quiet, then turn 2 the same way: speech ends at t1 + 100 ms, commit at t1 + 200 ms.
@@ -1732,7 +2001,7 @@ private func suggestions(_ texts: String...) -> AssistResult {
     await h.speak()
     await h.beQuiet(steps: 2)
     h.remoteTurn("Second one.")
-    #expect(await eventually { assistant.callCount == 2 })
+    #expect(await eventually { h.remoteLines.count == 2 })
     await h.beQuiet(steps: 5)
     let both = LatencyStat(p50: .milliseconds(150), p90: .milliseconds(200), count: 2)
     #expect(await waitForStat(.committed, toBe: both, in: latency) == both)
@@ -1741,40 +2010,38 @@ private func suggestions(_ texts: String...) -> AssistResult {
   @Test func aBreathBeforeAProviderTurnEndDoesNotMoveItsSpeechEnd() async throws {
     let latency = LatencyLog()
     let h = Harness(latency: latency)
-    let assistant = try #require(h.assistant)
     try await h.session.start()
-    // Speech ends at t0 + 100 ms; the pause at t0 + 700 ms asks early, answered at once.
+    // Speech ends at t0 + 100 ms; the pause at t0 + 700 ms flushes the words.
     await h.speak()
     h.remoteSTT.send(.partial("Where do we start"))
     #expect(await eventually { h.state.pendingRemoteText == "Where do we start" })
     await h.beQuiet(steps: 7)
-    #expect(await eventually { assistant.callCount == 1 })
-    assistant.yield(suggestions("Here"), call: 0)
-    #expect(await eventually { !h.state.suggestions.isEmpty })
-    // A breath, then the provider ends the turn (same words) before the breath's pause.
+    #expect(await eventually { h.remoteLines == ["Where do we start"] })
+    // A breath, then the provider commits and ends the turn (same words) before the breath's
+    // pause: the commit is timed from the speech end, not from the breath.
     await h.speak()
     await h.beQuiet(steps: 2)
     h.remoteSTT.send(.committed("Where do we start?"))
     h.remoteSTT.send(.turnEnded)
+    let committed = LatencyStat(p50: .milliseconds(800), p90: .milliseconds(800), count: 1)
+    #expect(await waitForStat(.committed, toBe: committed, in: latency) == committed)
+    // The breath's own pause comes after the turn ended and moves nothing.
     await h.beQuiet(steps: 5)
     await settle()
-    #expect(assistant.callCount == 1)
-    let stat = await waitForStat(.firstSuggestionToken, count: 1, in: latency)
-    #expect(stat == LatencyStat(p50: .milliseconds(600), p90: .milliseconds(600), count: 1))
+    #expect(await latency.summary()[.committed] == committed)
   }
 
   @Test func aLateCommitAfterATurnIsTimedFromItsOwnPause() async throws {
     // A provider with no partials (like Apple's) commits after the detector's turn end.
     let latency = LatencyLog()
     let h = Harness(latency: latency)
-    let assistant = try #require(h.assistant)
     try await h.session.start()
     for (index, text) in ["Where are you?", "And you?"].enumerated() {
       // Speech ends 100 ms after it starts; the commit comes at the turn end, 1.5 s later.
       await h.speak()
       await h.beQuiet(steps: 15)
       h.remoteSTT.send(.committed(text))
-      #expect(await eventually { assistant.callCount == index + 1 })
+      #expect(await eventually { h.remoteLines.count == index + 1 })
     }
     let both = LatencyStat(p50: .milliseconds(1400), p90: .milliseconds(1400), count: 2)
     #expect(await waitForStat(.committed, toBe: both, in: latency) == both)

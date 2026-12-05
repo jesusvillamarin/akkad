@@ -2,9 +2,10 @@
 
 Akkad is a native macOS app that translates a Google Meet call as it happens and suggests what
 you could say next. You hear the other person as usual; Akkad shows their words translated,
-sentence by sentence, in a small floating panel, explains hard terms, and offers a few natural
-replies. When you would rather say something in your own language, hold a key, speak, and Akkad
-shows the translated sentence to read aloud.
+sentence by sentence, in a small glass island at the top of your screen (or a floating orb),
+explains hard terms, and, when you ask, offers a few natural replies. When you would rather say
+something in your own language, hold a key, speak, and Akkad shows the translated sentence to
+read aloud.
 
 > **Status: pre-alpha.** Under active development; nothing is released yet. Expect rough edges
 > and breaking changes.
@@ -43,7 +44,7 @@ changes. Run the unit tests with `swift test --package-path Packages/AkkadKit`.
 2. In the menu, pick the languages, the call app (Google Chrome for Meet) and the engine, then
    **Start**. The first time, macOS asks to download the language packs for on-device
    translation. If you decline, Claude translates instead (this needs the Anthropic key), and
-   the panel's status bar says "Claude" rather than "On-device".
+   the menu and the expanded island show "Claude" rather than "On-device".
 3. When macOS asks, allow **System Audio Recording** (System Settings › Privacy & Security ›
    Screen & System Audio Recording, under System Audio Recording Only) and the **Microphone**
    (unless you turn off "Also transcribe my microphone"). Akkad needs no other permission. Use
@@ -62,7 +63,7 @@ your own key. No audio and no transcripts are saved. The details are in
 
 ## Roadmap
 
-- **M1 - Founder build.** Chrome and Google Meet, cloud and on-device engines, floating panel,
+- **M1 - Founder build.** Chrome and Google Meet, cloud and on-device engines, the island (notch or floating),
   reply suggestions, "Say it for me", settings with API keys. Run from Xcode or a local build.
 - **M2 - Public v1.0.** Onboarding and permission-recovery screens, English/Spanish/Portuguese
   UI, verified presets for more call apps (at least Arc, Safari, Zoom), notarized DMG on GitHub

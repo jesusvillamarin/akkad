@@ -8,7 +8,8 @@ import Foundation
 /// Suggests replies for the other person's latest turn. `Assistant` conforms.
 public protocol AssistantProtocol: Sendable {
   /// A stream of cumulative results for this turn. A newer call supersedes the previous one.
-  func suggest(transcript: [Segment], latestRemoteTurn: String) async -> AsyncStream<AssistResult>
+  func suggest(context: ConversationContext, latestRemoteTurn: String) async
+    -> AsyncStream<AssistResult>
   /// Why the latest `suggest` failed, or `nil`. Read after its stream finished without results.
   var lastFailure: ClaudeError? { get async }
   /// Opens the connection the first request will use (no transcript sent; never fails).
@@ -22,11 +23,24 @@ extension AssistantProtocol {
 
 extension Assistant: AssistantProtocol {}
 
-/// Runs one live conversation: the remote lane (call audio → STT → sentences → translation →
-/// suggestions, asked early at pauses and at the end of each turn) and the optional mic lane (the user's lines, and "say it for
-/// me"). All decisions and all writes to `state` happen on the main actor, so a turn's token
-/// check and the write it guards are atomic; audio work (silence padding, pause detection)
-/// runs off the main actor. Nothing is written to disk.
+/// Keeps a summary of the conversation lines too old to send word for word.
+/// `ConversationSummarizer` conforms.
+public protocol SummarizerProtocol: Sendable {
+  /// Folds the lines not absorbed yet into the summary. Slow (a network request): never wait
+  /// for it where speed matters. Failures are swallowed.
+  func absorb(_ older: [Segment]) async
+  /// The summary so far, available at once even while `absorb` is running.
+  var summary: String? { get async }
+}
+
+extension ConversationSummarizer: SummarizerProtocol {}
+
+/// Runs one live conversation: the remote lane (call audio → STT → sentences → translation),
+/// reply suggestions when the user asks for them (`requestSuggestions`), and the optional mic
+/// lane (the user's lines, and "say it for me"). All decisions and all writes to `state`
+/// happen on the main actor, so a turn's token check and the write it guards are atomic;
+/// audio work (silence padding, pause detection) runs off the main actor. Nothing is written
+/// to disk.
 @MainActor
 public final class Session {
   public let state: SessionState
@@ -38,6 +52,7 @@ public final class Session {
   private let micSTT: SpeechToTextProvider?
   private let translator: Translator
   private let assistant: AssistantProtocol?
+  private let summarizer: SummarizerProtocol?
   private let latency: LatencyLog?
   private let clock: SessionClock
 
@@ -47,6 +62,8 @@ public final class Session {
   /// On the say-it card when dictation could not start.
   static let sayItFailedNotice = "Couldn't hear that. Try again."
   private static let busyNotice = "Assistant busy, try again"
+  /// When suggestions are requested and the other person has said nothing yet.
+  public static let nothingToAnswerNotice = "Nothing to answer yet"
 
   // MARK: Lifecycle
 
@@ -85,7 +102,7 @@ public final class Session {
   /// When the latest partial brought new text: when the words that are still pending reached
   /// the session, the start of the per-sentence translation latency for flushed text.
   private var lastTextAt: ContinuousClock.Instant?
-  /// Sentences emitted since the last turn end; the assistant gets their text.
+  /// Sentences emitted since the last turn end (their words are the turn's word count).
   private var turnUnits: [SentenceUnit] = []
   /// Latency-log id of the turn in progress (or of the turn that just ended, until new speech).
   private var turnID = UUID()
@@ -112,25 +129,20 @@ public final class Session {
 
   // MARK: Assistant
 
+  /// Bumped by every request and by `stop`: a stream result counts only while its token is
+  /// the latest.
   private var assistToken = 0
   private var assistTask: Task<Void, Never>?
-  /// The request sent early, at a 700 ms pause, for the turn so far: its text, word count
-  /// and token. Adopted at turn end when the text hasn't changed; cancelled when new words
-  /// come first (speech alone, such as a breath, doesn't cancel it).
-  private var speculation: (text: String, words: Int, token: Int)?
-  /// Early requests sent in this turn, and the turn's word count at the last one (kept when
-  /// that request is cancelled).
-  private var speculationsInTurn = 0
-  private var lastSpeculationWords = 0
-  static let maxSpeculationsPerTurn = 3
-  /// New words since the last early request needed for another, unless the text now ends a
-  /// sentence.
-  static let minNewWordsToSpeculate = 3
-  /// The request whose results count as the turn's suggestions in the latency log: the one
-  /// sent at turn end, or the early one adopted then.
-  private var keptAssistToken: Int?
-  /// When the in-flight early request showed its first result, logged only if it is adopted.
-  private var earlyFirstResult: (token: Int, at: ContinuousClock.Instant)?
+  /// How often the older lines are folded into the summary while the session runs.
+  private static let summaryInterval: Duration = .seconds(120)
+  /// Lines older than this are folded into the summary. Shorter than the recent window by one
+  /// timer interval, so a line is absorbed before it leaves the window and, with the next
+  /// request, is in the window or in the summary (lines 180 to 300 s old are in both).
+  private static let absorbWindow = ConversationContext.recentWindow - summaryInterval
+  /// The background `absorb` in flight, if any. Only one runs at a time.
+  private var summaryTask: Task<Void, Never>?
+  /// Bumped by `stop`, so an `absorb` that finishes after a stop can't clear a newer one.
+  private var summaryToken = 0
 
   // MARK: Mic lane
 
@@ -189,13 +201,14 @@ public final class Session {
     micSTT: SpeechToTextProvider?,
     translator: Translator,
     assistant: AssistantProtocol?,
+    summarizer: SummarizerProtocol? = nil,
     latency: LatencyLog?,
     state: SessionState
   ) {
     self.init(
       pair: pair, remote: remote, mic: mic, remoteSTT: remoteSTT, micSTT: micSTT,
-      translator: translator, assistant: assistant, latency: latency, state: state,
-      clock: .live)
+      translator: translator, assistant: assistant, summarizer: summarizer, latency: latency,
+      state: state, clock: .live)
   }
 
   init(
@@ -206,6 +219,7 @@ public final class Session {
     micSTT: SpeechToTextProvider?,
     translator: Translator,
     assistant: AssistantProtocol?,
+    summarizer: SummarizerProtocol? = nil,
     latency: LatencyLog?,
     state: SessionState,
     clock: SessionClock
@@ -217,6 +231,7 @@ public final class Session {
     self.micSTT = micSTT
     self.translator = translator
     self.assistant = assistant
+    self.summarizer = summarizer
     self.latency = latency
     self.state = state
     self.clock = clock
@@ -281,13 +296,18 @@ public final class Session {
     }
 
     let padded = Lane.padded(remoteAudio, clock: clock, padding: .remote)
-    let onPause: @Sendable (PauseEvent, ContinuousClock.Instant?) async -> Void = {
-      [weak self] event, speechEnd in
-      await self?.handlePause(event, speechEnd: speechEnd, run: run)
-    }
+    let (pauses, pauseSink) = Self.pauseStream()
+    laneTasks.append(drainPauses(pauses, run: run))
+    let (remoteLevels, remoteLevelSink) = Self.levelStream()
+    laneTasks.append(drainLevels(remoteLevels, lane: .remote, run: run))
+    let now = clock.now
     laneTasks.append(
       Task.detached {
-        await Lane.pumpRemote(padded, into: sttContinuation, onPause: onPause)
+        await Lane.pumpRemote(
+          padded, into: sttContinuation, now: now, onLevel: { remoteLevelSink.yield($0) },
+          onPause: { pauseSink.yield(($0, $1)) })
+        pauseSink.finish()
+        remoteLevelSink.finish()
       })
     laneTasks.append(
       Task { [weak self] in
@@ -299,6 +319,13 @@ public final class Session {
       Task { [weak self] in
         for await _ in ticks { self?.tick(run: run) }
       })
+    if summarizer != nil {
+      let summaryTicks = clock.ticks(Self.summaryInterval)
+      laneTasks.append(
+        Task { [weak self] in
+          for await _ in summaryTicks { self?.absorbOlderLines(run: run) }
+        })
+    }
     model.phase = .running
 
     // Superseded here, the run is already running: the waiting `stop` tears it down.
@@ -345,14 +372,17 @@ public final class Session {
     laneTasks = []
     assistTask?.cancel()
     assistTask = nil
-    speculation = nil
-    keptAssistToken = nil
-    earlyFirstResult = nil
+    assistToken &+= 1
+    summaryTask?.cancel()
+    summaryTask = nil
+    summaryToken &+= 1
+    state.isSuggesting = false
     if isDictating {
       sayItToken &+= 1
       state.sayIt = nil
     }
     stopMicLane()
+    state.remoteLevel = 0
     captureStatusTask?.cancel()
     captureStatusTask = nil
     model = StatusModel(failure: failure)
@@ -464,9 +494,6 @@ public final class Session {
     nextTurnSpeechEnd = nil
     commitBelongsToEndedTurn = false
     isQuietAfterTurnEnd = false
-    speculation = nil
-    speculationsInTurn = 0
-    lastSpeculationWords = 0
     updatePending()
   }
 
@@ -511,7 +538,29 @@ public final class Session {
       remoteFailure = reason
     }
     updatePending()
-    cancelSpeculationIfTurnGrew()
+  }
+
+  /// A remote pause event and the instant the speech before it ended (see `Lane.pumpRemote`).
+  private typealias PauseReport = (event: PauseEvent, speechEnd: ContinuousClock.Instant?)
+
+  /// A hand-off for the remote lane's pause events that never blocks the audio pump. Unlike
+  /// levels, every event counts and their order matters: the buffer is unbounded (there are
+  /// a few per turn).
+  private static func pauseStream() -> (
+    AsyncStream<PauseReport>, AsyncStream<PauseReport>.Continuation
+  ) {
+    AsyncStream.makeStream(of: PauseReport.self)
+  }
+
+  /// Moves the remote lane's pause events from its audio pump to the main actor, in order.
+  /// Each one carries its own speech-end instant, so a late handling doesn't shift the
+  /// latency marks. Ends when the pump finishes the stream.
+  private func drainPauses(_ pauses: AsyncStream<PauseReport>, run: Int) -> Task<Void, Never> {
+    Task { [weak self] in
+      for await pause in pauses {
+        self?.handlePause(pause.event, speechEnd: pause.speechEnd, run: run)
+      }
+    }
   }
 
   private func handlePause(_ event: PauseEvent, speechEnd: ContinuousClock.Instant?, run: Int) {
@@ -520,13 +569,11 @@ public final class Session {
     case .pause:
       if let speechEnd { markSpeechEnd(speechEnd) }
       emitRemote(segmenter.onPause(), fromCommit: false)
-      speculate()
     case .turnEnd:
       endTurn()
       isQuietAfterTurnEnd = true
     case .speechResumed:
-      // New speech: whatever the provider commits next is (also) a new turn. An early
-      // request stays: only new words cancel it (`cancelSpeculationIfTurnGrew`).
+      // New speech: whatever the provider commits next is (also) a new turn.
       commitBelongsToEndedTurn = false
       isQuietAfterTurnEnd = false
       if turnEnded { speechResumedSinceTurnEnd = true }
@@ -540,7 +587,6 @@ public final class Session {
     guard run == generation, model.phase == .running else { return }
     emitRemote(segmenter.onTick(at: clock.now()), fromCommit: false)
     updatePending()
-    cancelSpeculationIfTurnGrew()
   }
 
   /// Marks the turn's speech end at a pause, so latencies start when the speech did end:
@@ -570,8 +616,6 @@ public final class Session {
     speechEndMarkWords = 0
     speechResumedSinceTurnEnd = false
     lastPartialAt = nil
-    speculationsInTurn = 0
-    lastSpeculationWords = 0
     if let speechEnd = nextTurnSpeechEnd {
       mark(.speechEnded, turn: turnID, at: speechEnd)
       isSpeechEndMarked = true
@@ -606,7 +650,9 @@ public final class Session {
         beginTurnIfNeeded()
         turnUnits.append(unit)
       }
-      appendLine(TranscriptLine(id: unit.id, speaker: .remote, original: unit.text))
+      appendLine(
+        TranscriptLine(
+          id: unit.id, speaker: .remote, original: unit.text, spokenAt: clock.now()))
       translate(unit, textAt: unit.completedAt ?? flushedTextAt)
     }
   }
@@ -637,17 +683,14 @@ public final class Session {
     mark(.translated, turn: lineID, at: clock.now())
   }
 
-  /// End of turn (provider or 1.5 s of silence, whichever comes first): flush what is still
-  /// pending and ask for suggestions with the text of the whole turn, unless the early
-  /// request sent at a pause already asked about exactly that text.
+  /// End of turn (provider or 1.5 s of silence, whichever comes first): flushes what is still
+  /// pending and closes the turn for the latency log. Suggestions are not asked for here.
   private func endTurn() {
     if !remotePartial.isEmpty {
       emitRemote(segmenter.onPause(), fromCommit: false)
       commitBelongsToEndedTurn = true
     }
     guard !turnUnits.isEmpty else { return }
-    let text = turnText
-    let transcript = transcriptBeforeTurn()
     endedTurnWords = turnWordCount
     speechResumedSinceTurnEnd = false
     turnUnits = []
@@ -656,27 +699,7 @@ public final class Session {
       mark(.speechEnded, turn: turnID, at: lastPartialAt ?? clock.now())
       isSpeechEndMarked = true
     }
-    speculationsInTurn = 0
-    lastSpeculationWords = 0
-    // The request sent at the pause already asks about this exact text: keep it, unless it
-    // failed (then ask again; a refusal is not retried).
-    if let early = speculation, early.text == text, early.token == assistToken,
-      state.assistantNotice == nil
-    {
-      speculation = nil
-      keptAssistToken = early.token
-      if let first = earlyFirstResult, first.token == early.token {
-        mark(.firstSuggestionToken, turn: turnID, at: first.at)
-      }
-      earlyFirstResult = nil
-      return
-    }
-    speculation = nil
-    requestSuggestions(
-      transcript: transcript, latestRemoteTurn: text, turn: turnID, isEarly: false)
   }
-
-  private var turnText: String { turnUnits.map(\.text).joined(separator: " ") }
 
   /// Words of the turn so far, including the pending (not yet emitted) text.
   private var turnWordCount: Int {
@@ -691,93 +714,115 @@ public final class Session {
       .filter { !$0.isEmpty }
   }
 
-  /// Whether `text` ends with sentence-ending punctuation (closing quotes aside).
-  static func endsSentence(_ text: String) -> Bool {
-    let closers: Set<Character> = ["\"", "'", ")", "]", "”", "’", "»"]
-    let terminators: Set<Character> = [".", "?", "!", "…", "。", "？", "！"]
-    guard let last = text.last(where: { !$0.isWhitespace && !closers.contains($0) }) else {
-      return false
-    }
-    return terminators.contains(last)
+  // MARK: Suggestions
+
+  /// What a request answers: the other person's latest turn, the conversation before it split
+  /// into the recent lines (sent) and the ones to fold into the summary.
+  private struct SuggestionRequest {
+    let turn: String
+    let recent: [Segment]
+    let toAbsorb: [Segment]
   }
 
-  /// The conversation so far, without the current turn's lines (the request names the turn
-  /// separately).
-  private func transcriptBeforeTurn() -> [Segment] {
-    let turnLineIDs = Set(turnUnits.map(\.id))
+  /// The latest turn is the remote lines after the user's last line, joined, plus the text
+  /// still pending. When there are none (the user spoke last), it is the last remote line.
+  /// The conversation is every line before the turn. `nil` when the other person said nothing.
+  private func suggestionRequest() -> SuggestionRequest? {
+    let lines = state.lines
+    let pending = state.pendingRemoteText.trimmed
+    let afterLastMine = (lines.lastIndex { $0.speaker == .me }).map { $0 + 1 } ?? 0
+    let turnStart: Int
+    var parts = lines[afterLastMine...].filter { $0.speaker == .remote }.map(\.original)
+    if !parts.isEmpty || !pending.isEmpty {
+      turnStart = afterLastMine
+      if !pending.isEmpty { parts.append(pending) }
+    } else if let last = lines.lastIndex(where: { $0.speaker == .remote }) {
+      turnStart = last
+      parts = [lines[last].original]
+    } else {
+      return nil
+    }
+    let conversation = Self.segments(lines[..<turnStart])
     let now = clock.now()
-    return state.lines
-      .filter { !turnLineIDs.contains($0.id) }
-      .map {
-        Segment(id: $0.id, speaker: $0.speaker, text: $0.original, isFinal: true, startedAt: now)
-      }
+    return SuggestionRequest(
+      turn: parts.joined(separator: " "),
+      recent: ConversationContext.split(conversation, now: now).recent,
+      toAbsorb: ConversationContext.split(conversation, now: now, window: Self.absorbWindow).older)
   }
 
-  /// At a 700 ms pause, asks for suggestions for the turn so far, so they can be on screen
-  /// by the time the turn end (1.5 s of silence or the provider) is detected. After the
-  /// turn's first early request, another one needs `minNewWordsToSpeculate` new words or a
-  /// finished sentence, and a turn sends at most `maxSpeculationsPerTurn`.
-  private func speculate() {
-    guard assistant != nil, !turnUnits.isEmpty, speculation == nil,
-      speculationsInTurn < Self.maxSpeculationsPerTurn
-    else { return }
-    let text = turnText
-    let words = Self.words(text).count
-    if speculationsInTurn > 0 {
-      let newWords = words - lastSpeculationWords
-      guard newWords >= Self.minNewWordsToSpeculate || (newWords > 0 && Self.endsSentence(text))
-      else { return }
+  /// The transcript lines as segments, stamped with when they were spoken.
+  private static func segments(_ lines: ArraySlice<TranscriptLine>) -> [Segment] {
+    lines.map {
+      Segment(
+        id: $0.id, speaker: $0.speaker, text: $0.original, isFinal: true, startedAt: $0.spokenAt)
     }
-    requestSuggestions(
-      transcript: transcriptBeforeTurn(), latestRemoteTurn: text, turn: turnID, isEarly: true)
-    speculation = (text, words, assistToken)
-    speculationsInTurn += 1
-    lastSpeculationWords = words
   }
 
-  /// The turn has words the early request didn't ask about: it (and anything it showed)
-  /// answers an unfinished question. Called after every change to the remote text.
-  private func cancelSpeculationIfTurnGrew() {
-    guard let early = speculation, turnWordCount > early.words else { return }
-    speculation = nil
-    earlyFirstResult = nil
-    assistTask?.cancel()
-    assistTask = nil
-    assistToken &+= 1
-    if !state.suggestions.isEmpty { state.suggestions = [] }
-    if !state.terms.isEmpty { state.terms = [] }
-    if state.assistantNotice != nil { state.assistantNotice = nil }
+  /// The timer tick of run `run`: folds every line older than `absorbWindow` into the summary.
+  /// Ignored once the run is over: the tick stream keeps the newest tick, so one can arrive
+  /// after `stop` cancelled the lane tasks. (Internal for tests.)
+  func absorbOlderLines(run: Int) {
+    guard run == generation, model.phase == .running else { return }
+    let lines = Self.segments(state.lines[...])
+    absorbInBackground(
+      ConversationContext.split(lines, now: clock.now(), window: Self.absorbWindow).older)
   }
 
-  // MARK: Assistant
+  /// Starts `summarizer.absorb(older)` unless there is nothing to absorb or one is already in
+  /// flight, and returns at once. The summary lives in the summarizer, never in `state`.
+  private func absorbInBackground(_ older: [Segment]) {
+    guard let summarizer, summaryTask == nil, !older.isEmpty else { return }
+    let token = summaryToken
+    summaryTask = Task { [weak self] in
+      await summarizer.absorb(older)
+      guard let self, self.summaryToken == token else { return }
+      self.summaryTask = nil
+    }
+  }
 
-  /// `isEarly` marks a request sent at a pause: its first result is logged only if the turn
-  /// end adopts it.
-  private func requestSuggestions(
-    transcript: [Segment], latestRemoteTurn: String, turn: UUID, isEarly: Bool
-  ) {
-    // Replies to the previous turn would answer the wrong question.
+  /// Asks for reply suggestions for the other person's latest turn (the Suggest button). A
+  /// newer request supersedes the one in flight; what the last one showed is cleared when a
+  /// request starts. With nothing from the other person yet, shows `nothingToAnswerNotice`.
+  /// Does nothing while the session isn't running or has no assistant.
+  public func requestSuggestions() {
+    guard let assistant, model.phase == .running else { return }
+    guard let request = suggestionRequest() else {
+      state.assistantNotice = Self.nothingToAnswerNotice
+      return
+    }
+    // Replies to the previous turn (or request) would answer the wrong question.
     if !state.suggestions.isEmpty { state.suggestions = [] }
     if !state.terms.isEmpty { state.terms = [] }
-    if state.assistantNotice != nil { state.assistantNotice = nil }
-    guard let assistant else { return }
+    state.clearNotice()
+
+    // Bring the summary up to date for the next request. This one never waits for it.
+    absorbInBackground(request.toAbsorb)
 
     assistTask?.cancel()
     assistToken &+= 1
     let token = assistToken
-    keptAssistToken = isEarly ? nil : token
-    earlyFirstResult = nil
+    state.isSuggesting = true
+    // Suggestion latency runs from the press to the first result, under its own id.
+    let pressedAt = clock.now()
+    let requestID = UUID()
+    let summarizer = summarizer
     assistTask = Task { [weak self] in
-      // A newer turn may have come in before this task ran: send no request for this one.
+      // A newer request may have come in before this task ran: send nothing for this one.
+      defer { self?.suggestionsEnded(token: token) }
+      guard !Task.isCancelled, self?.assistToken == token else { return }
+      // The summary as it is now: a slow summarizer must not delay the request.
+      let summary = await summarizer?.summary
       guard !Task.isCancelled, self?.assistToken == token else { return }
       let results = await assistant.suggest(
-        transcript: transcript, latestRemoteTurn: latestRemoteTurn)
+        context: ConversationContext(summary: summary, recent: request.recent),
+        latestRemoteTurn: request.turn)
       var hasResult = false
       for await result in results {
         guard let self, self.assistToken == token, !Task.isCancelled else { return }
         if !hasResult {
           hasResult = true
-          self.firstResultArrived(token: token, turn: turn)
+          self.mark(.speechEnded, turn: requestID, at: pressedAt)
+          self.mark(.firstSuggestionToken, turn: requestID, at: self.clock.now())
         }
         if self.state.suggestions != result.suggestions {
           self.state.suggestions = result.suggestions
@@ -791,13 +836,11 @@ public final class Session {
     }
   }
 
-  private func firstResultArrived(token: Int, turn: UUID) {
-    let now = clock.now()
-    if keptAssistToken == token {
-      mark(.firstSuggestionToken, turn: turn, at: now)
-    } else {
-      earlyFirstResult = (token, now)
-    }
+  /// The request `token` is over, however it ended. A newer request (or `stop`) owns
+  /// `isSuggesting` by then, so a stale end leaves it alone.
+  private func suggestionsEnded(token: Int) {
+    guard assistToken == token else { return }
+    state.isSuggesting = false
   }
 
   static func notice(for failure: ClaudeError) -> String? {
@@ -835,9 +878,17 @@ public final class Session {
     startMicRun(.transcript)
     let padded = Lane.padded(audio, clock: clock, padding: .mic)
     let sink = micSink
+    let now = clock.now
+    let (micLevels, micLevelSink) = Self.levelStream()
+    laneTasks.append(drainLevels(micLevels, lane: .mic, run: run))
     laneTasks.append(
       Task.detached { [weak self] in
-        for await chunk in padded { sink.yield(chunk) }
+        var levels = LevelPublisher()
+        for await chunk in padded {
+          sink.yield(chunk)
+          if let level = levels.feed(chunk, now: now()) { micLevelSink.yield(level) }
+        }
+        micLevelSink.finish()
         sink.replace(with: nil)?.finish()
         await self?.micAudioEnded(run: run)
       })
@@ -849,9 +900,44 @@ public final class Session {
     guard run == generation else { return }
     isMicRunning = false
     state.isMicAvailable = false
+    state.micLevel = 0
     micRun?.task.cancel()
     micRun = nil
     cancelTranscriptRetry()
+  }
+
+  /// Which lane a published audio level belongs to.
+  enum LevelLane { case remote, mic }
+
+  /// A hand-off for a lane's levels that never blocks the writer (an audio pump): only the
+  /// newest unread level is kept.
+  private static func levelStream() -> (
+    AsyncStream<Float>, AsyncStream<Float>.Continuation
+  ) {
+    AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+  }
+
+  /// Moves a lane's levels from its audio pump to the state on the main actor, so a busy UI
+  /// can delay the orb but never the audio. Ends when the pump finishes the stream.
+  private func drainLevels(_ levels: AsyncStream<Float>, lane: LevelLane, run: Int) -> Task<
+    Void, Never
+  > {
+    Task { [weak self] in
+      for await level in levels { self?.publishLevel(level, lane: lane, run: run) }
+    }
+  }
+
+  /// Publishes a lane's level for the orb, unless its run is over (`stop` bumps `generation`
+  /// first, so a level that was in flight can't land after the reset to 0) or, for the mic,
+  /// the lane is off (its capture ended and reset the level to 0).
+  func publishLevel(_ level: Float, lane: LevelLane, run: Int) {
+    guard run == generation, model.phase == .running else { return }
+    switch lane {
+    case .remote: state.remoteLevel = level
+    case .mic:
+      guard isMicRunning else { return }
+      state.micLevel = level
+    }
   }
 
   private func stopMicLane() {
@@ -865,6 +951,7 @@ public final class Session {
     isDictating = false
     isMicRunning = false
     state.isMicAvailable = false
+    state.micLevel = 0
   }
 
   /// Starts a new mic STT run and points the mic audio at it. The previous run's audio
@@ -980,6 +1067,7 @@ public final class Session {
     }
     isMicRunning = false
     state.isMicAvailable = false
+    state.micLevel = 0
     micRun = nil
     micSink.replace(with: nil)?.finish()
     // Turn the microphone (and its indicator) off, unless a newer session run owns it.
@@ -1021,7 +1109,7 @@ public final class Session {
   private func appendMine(_ text: String) {
     let text = text.trimmed
     guard !text.isEmpty else { return }
-    appendLine(TranscriptLine(speaker: .me, original: text))
+    appendLine(TranscriptLine(speaker: .me, original: text, spokenAt: clock.now()))
   }
 
   // MARK: Say it for me

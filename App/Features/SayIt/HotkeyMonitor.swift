@@ -46,7 +46,7 @@ struct KeyCombo: Equatable, Sendable {
   static let controlShiftSpace = KeyCombo(
     keyCode: UInt32(kVK_Space), modifiers: [.control, .shift], keyName: "Space")
 
-  /// "⌥Space": how the panel names the combination.
+  /// "⌥Space": how the island names the combination.
   var displayName: String { modifiers.symbols + keyName }
 
   /// True while every modifier of the combination is still down. Without a key-up event, this
@@ -107,14 +107,11 @@ enum DictationWatchdog {
   static let pollInterval: Duration = .milliseconds(250)
   static let maxDuration: Duration = .seconds(60)
 
-  /// Whether to release now. `combo` is the hotkey that started the dictation, `nil` for the
-  /// mic button (which always gets its mouse-up, so only the cap applies).
+  /// Whether to release now. `combo` is the hotkey that started the dictation.
   static func shouldRelease(
-    combo: KeyCombo?, held: KeyCombo.Modifiers, elapsed: Duration
+    combo: KeyCombo, held: KeyCombo.Modifiers, elapsed: Duration
   ) -> Bool {
-    if elapsed >= maxDuration { return true }
-    guard let combo else { return false }
-    return !combo.isHeld(by: held)
+    elapsed >= maxDuration || !combo.isHeld(by: held)
   }
 }
 

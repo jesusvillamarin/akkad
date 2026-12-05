@@ -26,12 +26,19 @@ public struct TranscriptLine: Identifiable, Sendable, Equatable {
   public var original: String
   /// `nil` while translating, for the user's own lines, and when translation failed.
   public var translation: String?
+  /// When the line reached the transcript (the session clock): what splits the recent
+  /// conversation from the older one for suggestion requests.
+  public let spokenAt: ContinuousClock.Instant
 
-  public init(id: UUID = UUID(), speaker: Speaker, original: String, translation: String? = nil) {
+  public init(
+    id: UUID = UUID(), speaker: Speaker, original: String, translation: String? = nil,
+    spokenAt: ContinuousClock.Instant = .now
+  ) {
     self.id = id
     self.speaker = speaker
     self.original = original
     self.translation = translation
+    self.spokenAt = spokenAt
   }
 }
 
@@ -71,12 +78,23 @@ public final class SessionState {
   public var terms: [TermNote] = []
   public var suggestions: [ReplySuggestion] = []
   public var sayIt: SayItCard?
+  /// True from the moment suggestions are requested until their stream ends (or is cancelled).
+  public var isSuggesting = false
   /// Why suggestions are missing, when the assistant failed ("Check your Anthropic key").
   public var assistantNotice: String?
   /// False when there is no microphone lane (none configured, or it could not start).
   public var isMicAvailable = false
+  /// How loud the other person is right now, 0…1 (smoothed; 0 when the session is stopped).
+  public var remoteLevel: Float = 0
+  /// How loud the user is right now, 0…1 (smoothed; 0 without a mic lane or when stopped).
+  public var micLevel: Float = 0
 
   public init() {}
+
+  /// Clears `assistantNotice`: for the UI, once the notice has had its time or is stale.
+  public func clearNotice() {
+    if assistantNotice != nil { assistantNotice = nil }
+  }
 }
 
 /// The inputs that decide `SessionStatus`, and the rule that turns them into one value.

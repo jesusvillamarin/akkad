@@ -133,6 +133,16 @@ public struct ClaudeClient: Sendable {
     ClaudeClient(apiKey: apiKey, model: model, effort: effort, session: session)
   }
 
+  /// The same key and connection with another model and effort (`nil` sends none).
+  public func with(model: String, effort: Effort?) -> ClaudeClient {
+    ClaudeClient(apiKey: apiKey, model: model, effort: effort, session: session)
+  }
+
+  /// True when `other` sends the same API key, without exposing either key.
+  public func usesSameKey(as other: ClaudeClient) -> Bool {
+    apiKey == other.apiKey
+  }
+
   /// The exact request body `streamText` sends.
   static func body(
     model: String, effort: Effort? = defaultEffort, system: [SystemBlock],

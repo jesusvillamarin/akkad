@@ -12,27 +12,29 @@ import Translation
 /// The app's root state: settings, which keys exist, the current session and the windows.
 ///
 /// Every `start` builds a new `Session` with fresh captures and providers from the current
-/// settings; a `Session` and its captures are never reused. API keys are read from the
-/// Keychain only while building a session and are never kept here.
+/// settings; a `Session` and its captures are never reused. The one exception is the
+/// conversation summarizer, which a start that keeps the transcript carries over (see
+/// `summarizer`). API keys are read from the Keychain only while building a session; none is
+/// kept here, apart from inside that summarizer's client.
 @MainActor @Observable
 final class AppModel {
   /// How `start` treats the transcript already on screen.
   enum StartMode {
-    /// A new conversation: empty panel.
+    /// A new conversation: an empty island.
     case fresh
-    /// Resume or restart from the panel: the transcript stays.
+    /// Resume or restart from the island: the transcript stays.
     case keepTranscript
   }
 
-  /// Which translator a session uses. Shown in the panel's status bar, so a slower cloud
-  /// fallback is never silent.
+  /// Which translator a session uses. Shown in the menu and in the expanded island's status
+  /// line, so a slower cloud fallback is never silent.
   enum TranslationBackend {
     /// Apple's on-device models, for both directions of the pair.
     case onDevice
     /// Claude, because the pair isn't installed for on-device translation.
     case claude
 
-    /// One quiet word for the status bar.
+    /// One quiet word for the menu and the status line.
     var label: String {
       switch self {
       case .onDevice: "On-device"
@@ -64,12 +66,19 @@ final class AppModel {
   private static let muteTipShownKey = "sayItMuteTipShown"
 
   var settings: AppSettings {
-    didSet { if settings != oldValue { saveSettings() } }
+    didSet {
+      guard settings != oldValue else { return }
+      saveSettings()
+      // The display mode applies live; everything else waits for the next session.
+      if settings.displayMode != oldValue.displayMode {
+        islandController?.apply(mode: settings.displayMode)
+      }
+    }
   }
-  /// What the panel shows. A new one per conversation.
+  /// What the island shows. A new one per session.
   private(set) var state = SessionState()
-  /// The settings the panel's transcript belongs to (the running or last session), so the
-  /// status bar doesn't follow picker changes made in the menu meanwhile.
+  /// The settings the island's transcript belongs to (the running or last session), so the
+  /// status line doesn't follow picker changes made in the menu meanwhile.
   private(set) var sessionSettings: AppSettings?
   /// The translator of the running or last session.
   private(set) var sessionTranslation: TranslationBackend?
@@ -81,7 +90,7 @@ final class AppModel {
   /// Why Akkad stopped a session that failed while running. `Session.stop` resets the
   /// session's own status, so the reason is kept here until the next start.
   private(set) var stoppedError: String?
-  /// Why the last Start did nothing, shown in the setup view and the panel.
+  /// Why the last Start did nothing, shown in the setup view and the island.
   var setupMessage: String?
   /// Shown at the top of Settings, for example when a key is missing.
   var settingsNotice: String?
@@ -95,12 +104,27 @@ final class AppModel {
   private(set) var registeredHotkey: KeyCombo?
   /// True when no say-it hotkey could be registered while the mic was available.
   private(set) var isHotkeyUnavailable = false
-  /// True from press to release of the say-it hotkey or the panel's mic button.
+  /// True from press to release of the say-it hotkey.
   private(set) var isDictating = false
-  /// True while the panel's say-it text field is open (and has keyboard focus).
+  /// True while the island's say-it text field is open (and has keyboard focus).
   private(set) var isTypingSayIt = false
   /// The one-time "mute the call while you dictate" tip.
   private(set) var showsMuteTip = false
+  /// Which shape the island is in (design "The island").
+  private(set) var islandLayout: IslandLayout = .collapsed
+  /// The island's window is on screen (the menu's Show/Hide Island).
+  private(set) var isIslandVisible = false
+  /// The user closed the last request's bubbles and chips (✕, or the island collapsed).
+  /// Reset by the next request, since a stream can rewrite `state.suggestions` after ✕.
+  private(set) var areSuggestionsDismissed = false
+  /// Replies already copied: their bubbles fade away.
+  private(set) var usedSuggestions: Set<String> = []
+  /// Bumped by every request and every ✕, so a fade that was waiting for an older set of
+  /// replies can't hide a bubble of the new one.
+  @ObservationIgnored private var suggestionsGeneration = 0
+  /// The say-it card is on the island. It stays in `state.sayIt` until the next say-it, but
+  /// the island shows it only while it is fresh (until ✕ or the island collapses).
+  private(set) var showsSayItCard = false
   /// The Claude models the Anthropic key can use, newest first, for the Settings pickers.
   private(set) var claudeModels: [ClaudeModelInfo] = []
   /// Where loading `claudeModels` stands.
@@ -116,6 +140,10 @@ final class AppModel {
   /// True while a `Session` object is held, including one that stopped by itself (error).
   private var hasSession = false
   @ObservationIgnored private var session: Session?
+  /// The summary of the conversation on screen, kept across sessions so pause and play or
+  /// Restart (`.keepTranscript`) neither lose it nor send the older lines to Anthropic again.
+  /// Replaced by a `.fresh` start, or when the languages or the Anthropic key changed.
+  @ObservationIgnored private var summarizer: ConversationSummarizer?
   /// The `Session.stop()` in flight, which every later release and start waits for.
   @ObservationIgnored private var releaseTask: Task<Void, Never>?
   /// Bumped by every `start` and `stop`; a `start` that finds it changed after an `await`
@@ -123,7 +151,13 @@ final class AppModel {
   @ObservationIgnored private var startGeneration = 0
   @ObservationIgnored private let keychain: SecretStore
   @ObservationIgnored private let defaults: UserDefaults
-  @ObservationIgnored private var panelController: PanelController?
+  /// Collapses the island after a quiet spell (see `armIslandCollapse`).
+  @ObservationIgnored private var islandCollapseTask: Task<Void, Never>?
+  /// Clears the "Nothing to answer yet" notice.
+  @ObservationIgnored private var noticeClearTask: Task<Void, Never>?
+  /// The pointer is over the island or its bubbles: it stays as it is.
+  @ObservationIgnored private var isIslandHovered = false
+  @ObservationIgnored private var islandController: IslandController?
   @ObservationIgnored private var settingsWindow: SettingsWindowController?
   /// Registered while a session exists, so the combination is free otherwise.
   @ObservationIgnored private var hotkey: HotkeyMonitor?
@@ -198,7 +232,7 @@ final class AppModel {
       from: direction.source(in: pair), to: direction.target(in: pair))
   }
 
-  /// A session is listening (or starting): what the menu icon, the menu and the panel's
+  /// A session is listening (or starting): what the menu icon, the menu and the island's
   /// pause button show. False once the session stopped by itself with an error; Start and
   /// Restart then replace it.
   var isRunning: Bool { hasSession && state.status.errorMessage == nil }
@@ -212,7 +246,7 @@ final class AppModel {
     return state.status
   }
 
-  /// The settings to label the panel with.
+  /// The settings to label the island with.
   var displayedSettings: AppSettings { sessionSettings ?? settings }
 
   /// Builds the providers from the settings and starts a session, replacing one that stopped
@@ -273,7 +307,7 @@ final class AppModel {
       backend = .onDevice
     } else if let client {
       // The pair isn't installed for both directions (a download was declined, or only one
-      // direction is in). The status bar says "Claude", so the slower path is visible.
+      // direction is in). The menu and the island say "Claude", so the slower path is visible.
       translator = ClaudeTranslator(client: client.with(effort: translationEffort))
       backend = .claude
     } else {
@@ -286,11 +320,14 @@ final class AppModel {
     let useMic = current.micLaneEnabled
     let latency = current.debugLatencyLog ? LatencyLog() : nil
     // Each session writes only its own state object, so a released session can't touch the
-    // new one; "keep transcript" copies the lines and term notes across.
+    // new one; "keep transcript" copies the lines across (not the last request's results).
     let sessionState = SessionState()
-    if mode == .keepTranscript {
-      sessionState.lines = state.lines
-      sessionState.terms = state.terms
+    if mode == .keepTranscript { sessionState.lines = state.lines }
+    // The summary of older lines is written by a small model with the same Anthropic key.
+    let sessionSummarizer = client.map { client in
+      mode == .keepTranscript
+        ? ConversationSummarizer.continuing(summarizer, client: client, pair: pair)
+        : ConversationSummarizer(client: client, pair: pair)
     }
     let newSession = Session(
       pair: pair,
@@ -300,10 +337,13 @@ final class AppModel {
       micSTT: useMic ? speech : nil,
       translator: translator,
       assistant: client.map { Assistant(client: $0, pair: pair) },
+      summarizer: sessionSummarizer,
       latency: latency,
       state: sessionState)
 
     state = sessionState
+    summarizer = sessionSummarizer
+    resetIslandResults()
     sessionSettings = current
     sessionTranslation = backend
     session = newSession
@@ -312,7 +352,7 @@ final class AppModel {
     latencyLog = latency
     watchMicAvailability(of: newSession, state: sessionState)
     watchForFailure(of: newSession, state: sessionState)
-    showPanel()
+    showIsland()
 
     do {
       try await newSession.start()
@@ -396,26 +436,22 @@ final class AppModel {
 
   // MARK: Say it for me
 
-  /// The footer line under the say-it card: how to dictate, or why only typing works.
+  /// What the island's Say it button's tooltip says: how to say something for the user (type,
+  /// or dictate with the hotkey), or why only typing works.
   var sayItHint: String {
     let theirs = displayedSettings.languagePair.theirs.setupName
     let hotkey = registeredHotkey ?? Self.sayItHotkeys[0]
     if state.status != .starting, !state.isMicAvailable {
-      return "Microphone off · type to say it in \(theirs)"
+      return "Say it in \(theirs): type (the microphone is off)"
     }
     if isHotkeyUnavailable {
-      return "No shortcut available · hold the mic to say it in \(theirs)"
+      return "Say it in \(theirs): type (no dictation shortcut is available)"
     }
-    guard registeredHotkey != nil else { return "Hold the mic to say it in \(theirs)" }
-    return "Hold \(hotkey.displayName) to say it in \(theirs)"
+    guard registeredHotkey != nil else { return "Say it in \(theirs): type" }
+    return "Say it in \(theirs): type, or hold \(hotkey.displayName) to dictate"
   }
 
-  /// Mic button down: dictation in the user's language starts.
-  func pressSayIt() {
-    beginDictation(hotkey: nil)
-  }
-
-  /// Hotkey or mic button up (or the watchdog): what was said is translated onto the card.
+  /// Hotkey up (or the watchdog): what was said is translated onto the card.
   func releaseSayIt() {
     guard isDictating else { return }
     isDictating = false
@@ -436,19 +472,26 @@ final class AppModel {
     Task { await session.sayItTyped(text) }
   }
 
-  /// Opens the say-it text field: the panel takes keyboard focus (Akkad stays inactive). If
-  /// the panel can't become key, the field closes again.
+  /// Opens the say-it text field: the island grows to Typing and the panel takes keyboard
+  /// focus (Akkad stays inactive). If the panel can't become key, the field closes again.
   func beginTypingSayIt() {
-    guard isRunning, !isTypingSayIt, let panelController else { return }
+    guard isRunning, !isTypingSayIt, let islandController else { return }
     isTypingSayIt = true
-    panelController.beginTyping()
+    islandCollapseTask?.cancel()
+    islandLayout = .typing
+    islandController.beginTyping()
   }
 
-  /// Closes the text field (submit, Escape, ✕) and gives focus back to the call app.
+  /// Closes the text field (Escape, the Say it button, session end) and gives focus back to
+  /// the call app. The island goes back to Live.
   func endTypingSayIt() {
     guard isTypingSayIt else { return }
     isTypingSayIt = false
-    panelController?.endTyping()
+    if islandLayout == .typing {
+      islandLayout = .live
+      armIslandCollapse()
+    }
+    islandController?.endTyping()
   }
 
   /// The user clicked another window while typing: the field closes, focus stays there.
@@ -460,10 +503,11 @@ final class AppModel {
     showsMuteTip = false
   }
 
-  /// Hotkey (`hotkey`) or mic button (`nil`) down.
-  private func beginDictation(hotkey: KeyCombo?) {
+  /// The say-it hotkey `hotkey` is down. A hidden island comes back to show the card.
+  private func beginDictation(hotkey: KeyCombo) {
     guard let session, isRunning, !isDictating, state.isMicAvailable else { return }
     isDictating = true
+    if !isIslandVisible { showIsland() }
     showMuteTipOnce()
     sayItBegin = Task { await session.beginSayIt() }
     startDictationWatchdog(hotkey: hotkey)
@@ -471,7 +515,7 @@ final class AppModel {
 
   /// Releases the dictation if the hotkey's modifiers are no longer held (its key-up was lost,
   /// or ⌥ came up before Space), or after `DictationWatchdog.maxDuration` in any case.
-  private func startDictationWatchdog(hotkey: KeyCombo?) {
+  private func startDictationWatchdog(hotkey: KeyCombo) {
     dictationWatchdog?.cancel()
     let start = ContinuousClock.now
     dictationWatchdog = Task { [weak self] in
@@ -485,7 +529,7 @@ final class AppModel {
         else { continue }
         // The combination is up for sure: forget the press, so the next one counts. After
         // the cap with the keys still down, the press stays (the real key-up resets it).
-        if let hotkey, !hotkey.isHeld(by: held) { self.hotkey?.cancelPress() }
+        if !hotkey.isHeld(by: held) { self.hotkey?.cancelPress() }
         self.releaseSayIt()
         return
       }
@@ -513,7 +557,8 @@ final class AppModel {
   }
 
   /// Registers the first say-it combination macOS accepts, skipping any an enabled system
-  /// shortcut uses. If none registers, the panel says so and the mic button still works.
+  /// shortcut uses. If none registers, the island says so (Say it's tooltip) and typing still
+  /// works.
   private func registerHotkey() {
     let systemHotKeys = SymbolicHotKey.current()
     for combo in Self.sayItHotkeys where !combo.isTaken(by: systemHotKeys) {
@@ -561,19 +606,237 @@ final class AppModel {
     NSApp.terminate(nil)
   }
 
-  // MARK: Windows
+  // MARK: Island
 
-  /// Shows the floating panel without activating Akkad (Meet keeps focus).
-  func showPanel() {
-    if panelController == nil { panelController = PanelController(model: self) }
-    panelController?.show()
+  /// The orb's phase without the audio levels (they can only turn Listening into Listening
+  /// (me) or Working), which is all "needs the user" depends on.
+  var needsAttention: Bool {
+    OrbPhase.resolve(
+      status: displayedStatus, isDictating: false, isSayItWorking: false, isSuggesting: false,
+      remoteLevel: 0, micLevel: 0) == .attention
   }
 
-  /// The panel's close button: stops listening and hides the panel.
-  func closePanel() {
-    panelController?.hide()
-    supersedeStart()  // now, so a start in progress can't show the panel again
-    Task { await stop() }
+  /// The last request's replies, unless they were closed.
+  var visibleSuggestions: [ReplySuggestion] { areSuggestionsDismissed ? [] : state.suggestions }
+
+  /// The last request's term notes, unless they were closed.
+  var visibleTerms: [TermNote] { areSuggestionsDismissed ? [] : state.terms }
+
+  /// How many bubbles are on screen.
+  private var shownSuggestionCount: Int {
+    visibleSuggestions.filter { !usedSuggestions.contains($0.text) }.count
+  }
+
+  var isSayItCardShown: Bool { showsSayItCard && state.sayIt != nil }
+
+  /// The island's size in its layout, bubbles not included. The window follows it.
+  var islandSize: CGSize {
+    IslandMetrics.size(
+      layout: islandLayout, hasTerms: !visibleTerms.isEmpty, hasCard: isSayItCardShown)
+  }
+
+  /// The island plus the room under it for suggestion bubbles and a notice: what the window
+  /// has to hold. Width is `IslandMetrics.width` in every layout but Collapsed.
+  var islandWindowSize: CGSize {
+    let island = islandSize
+    guard islandLayout != .collapsed else { return island }
+    let below = IslandMetrics.bubbleZoneHeight(
+      count: shownSuggestionCount, hasNotice: state.assistantNotice != nil)
+    return CGSize(width: island.width, height: island.height + below)
+  }
+
+  /// Something is happening that the user is part of, so the island stays open: an error to
+  /// read, the say-it field or dictation, a request in flight.
+  var isIslandHeld: Bool {
+    needsAttention || state.isSuggesting || isTypingSayIt || isDictating
+      || state.sayIt?.isWorking == true
+  }
+
+  /// Suggest can be pressed: a session is listening (or waiting for the call app). It is off
+  /// while the session starts (the session would ignore the press), reconnects or needs a
+  /// permission.
+  var canSuggest: Bool { isRunning && displayedStatus.acceptsSuggestions }
+
+  /// Asks for reply suggestions for the other person's latest turn (the Suggest button). The
+  /// previous bubbles and notice are replaced. Does nothing unless `canSuggest`.
+  func requestSuggestions() {
+    guard canSuggest else { return }
+    areSuggestionsDismissed = false
+    usedSuggestions = []
+    suggestionsGeneration &+= 1
+    session?.requestSuggestions()
+    if state.assistantNotice == Session.nothingToAnswerNotice { scheduleNoticeClear() }
+    islandReveal()
+  }
+
+  /// ✕ on the bubbles: they, the term chips and any notice go until the next request.
+  func dismissSuggestions() {
+    areSuggestionsDismissed = true
+    suggestionsGeneration &+= 1
+    state.clearNotice()
+  }
+
+  /// A reply was copied: its bubble fades away after a moment.
+  func useSuggestion(_ text: String) {
+    let generation = suggestionsGeneration
+    Task { [weak self] in
+      try? await Task.sleep(for: .seconds(1.2))
+      guard let self, self.suggestionsGeneration == generation else { return }
+      self.usedSuggestions.insert(text)
+    }
+  }
+
+  func dismissSayItCard() {
+    showsSayItCard = false
+  }
+
+  /// A click on the island: Collapsed opens to Live, Live to Expanded, Expanded back to Live.
+  func islandTapped() {
+    switch islandLayout {
+    case .collapsed:
+      islandLayout = .live
+      armIslandCollapse()
+    case .live:
+      islandCollapseTask?.cancel()
+      islandLayout = .expanded
+    case .expanded:
+      collapseExpandedIsland()
+    case .typing:
+      break
+    }
+  }
+
+  /// A click in Expanded. The island never takes keyboard focus outside Typing (the call app
+  /// keeps it), so a click is the only way back to Live.
+  private func collapseExpandedIsland() {
+    guard islandLayout == .expanded else { return }
+    islandLayout = .live
+    armIslandCollapse()
+  }
+
+  func setIslandHovered(_ isHovered: Bool) {
+    isIslandHovered = isHovered
+    if !isHovered { armIslandCollapse() }
+  }
+
+  /// New text reached the transcript: the island opens, and the quiet spell starts over. New
+  /// text from the other person also retires "Nothing to answer yet".
+  func islandTextArrived(isRemote: Bool) {
+    if isRemote { clearNothingToAnswerNotice() }
+    islandReveal()
+  }
+
+  /// The say-it card changed (dictation started, a translation landed, the session ended).
+  /// A hidden island comes back to show the card.
+  func islandSayItChanged() {
+    showsSayItCard = state.sayIt != nil
+    guard showsSayItCard else { return }
+    if !isIslandVisible { showIsland() }
+    islandReveal()
+  }
+
+  /// Something to show arrived (a card, suggestions, an error): open and start the timer.
+  func islandReveal() {
+    if islandLayout == .collapsed { islandLayout = .live }
+    armIslandCollapse()
+  }
+
+  /// What keeps the island open changed: if it ended, the quiet spell starts.
+  func islandHoldChanged() {
+    armIslandCollapse()
+  }
+
+  /// How long Live waits with no new text before shrinking to the orb, and how long when
+  /// there are replies, term notes or a say-it card to use.
+  static let islandQuietInterval = Duration.seconds(8)
+  static let islandResultInterval = Duration.seconds(30)
+  /// How long "Nothing to answer yet" stays.
+  static let noticeLifetime = Duration.seconds(4)
+
+  /// Starts (again) the wait before Live collapses to the orb.
+  private func armIslandCollapse() {
+    islandCollapseTask?.cancel()
+    guard islandLayout == .live else { return }
+    let hasResults =
+      shownSuggestionCount > 0 || isSayItCardShown || !visibleTerms.isEmpty
+    let interval = hasResults ? Self.islandResultInterval : Self.islandQuietInterval
+    islandCollapseTask = Task { [weak self] in
+      try? await Task.sleep(for: interval)
+      guard !Task.isCancelled else { return }
+      self?.collapseIslandIfQuiet()
+    }
+  }
+
+  /// Collapses unless the user is in the middle of something. Hover and holds re-arm the
+  /// timer when they end, so this never has to wait by itself.
+  private func collapseIslandIfQuiet() {
+    guard islandLayout == .live, !isIslandHovered, !isIslandHeld else { return }
+    islandLayout = .collapsed
+    // What was on the island goes with it.
+    showsSayItCard = false
+    areSuggestionsDismissed = true
+    state.clearNotice()
+  }
+
+  private func scheduleNoticeClear() {
+    noticeClearTask?.cancel()
+    noticeClearTask = Task { [weak self] in
+      try? await Task.sleep(for: Self.noticeLifetime)
+      guard !Task.isCancelled, let self else { return }
+      self.clearNothingToAnswerNotice()
+    }
+  }
+
+  /// "Nothing to answer yet" is only true until the other person says something; other
+  /// notices (a bad key) stay until the next request.
+  private func clearNothingToAnswerNotice() {
+    if state.assistantNotice == Session.nothingToAnswerNotice { state.clearNotice() }
+  }
+
+  /// A new session starts with none of the last one's results (replies, term notes, say-it
+  /// card), also when it keeps the transcript: they belonged to a request of the old session.
+  /// A fade still waiting for an old reply can't touch the new ones.
+  private func resetIslandResults() {
+    areSuggestionsDismissed = false
+    usedSuggestions = []
+    suggestionsGeneration &+= 1
+    showsSayItCard = false
+  }
+
+  // MARK: Windows
+
+  /// Shows the island, in the display mode from Settings, without activating Akkad (Meet
+  /// keeps focus).
+  func showIsland() {
+    if islandController == nil {
+      islandController = IslandController(model: self, defaults: defaults)
+    }
+    islandController?.show()
+    isIslandVisible = true
+  }
+
+  /// Takes the island off screen (the session, if any, keeps running). The say-it field
+  /// closes first, so focus goes back to the call app.
+  func hideIsland() {
+    if isTypingSayIt { endTypingSayIt() }
+    islandController?.hide()
+    isIslandVisible = false
+    // The pointer can't leave a window that is gone: no hover end will come.
+    isIslandHovered = false
+  }
+
+  /// The island's size changed (`islandWindowSize`): its window follows.
+  func islandWindowSizeChanged() {
+    islandController?.layoutDidChange(islandWindowSize)
+  }
+
+  /// Floating mode: the orb is being dragged.
+  func islandDragged(_ phase: IslandDragPhase) {
+    switch phase {
+    case .began: islandController?.beginDrag()
+    case .moved: islandController?.continueDrag()
+    case .ended: islandController?.endDrag()
+    }
   }
 
   /// Opens Settings. A plain open clears any earlier notice.
@@ -607,7 +870,10 @@ final class AppModel {
     }
     refreshStoredKeys()
     if key == .elevenLabs { settingsNotice = nil }
-    if key == .anthropic { Task { await loadClaudeModels(force: true) } }
+    if key == .anthropic {
+      summarizer = nil
+      Task { await loadClaudeModels(force: true) }
+    }
     return true
   }
 
@@ -615,6 +881,7 @@ final class AppModel {
     try? keychain.set(nil, for: key)
     refreshStoredKeys()
     if key == .anthropic {
+      summarizer = nil
       claudeModels = []
       claudeModelsStatus = .idle
     }

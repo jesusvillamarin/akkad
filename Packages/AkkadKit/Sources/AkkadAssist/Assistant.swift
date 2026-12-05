@@ -61,7 +61,8 @@ public actor Assistant {
     await warm()
   }
 
-  public func suggest(transcript: [Segment], latestRemoteTurn: String) -> AsyncStream<AssistResult>
+  public func suggest(context: ConversationContext, latestRemoteTurn: String)
+    -> AsyncStream<AssistResult>
   {
     if let current {
       current.task.cancel()
@@ -75,7 +76,7 @@ public actor Assistant {
     let text = textStream(
       AssistRequestBuilder.system,
       AssistRequestBuilder.messages(
-        pair: pair, transcript: transcript, latestRemoteTurn: latestRemoteTurn),
+        pair: pair, context: context, latestRemoteTurn: latestRemoteTurn),
       AssistRequestBuilder.schema)
 
     let generation = self.generation

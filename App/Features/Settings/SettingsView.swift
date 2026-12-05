@@ -3,9 +3,12 @@ import AkkadCore
 import AppKit
 import SwiftUI
 
-/// API keys (Keychain only), the Claude model and effort, the mic lane and the debug latency
-/// log.
+/// API keys (Keychain only), the Claude model and effort, where the island shows, the mic lane
+/// and the debug latency log.
 struct SettingsView: View {
+  private static let displayFooter =
+    "Notch keeps the island at the top of the screen, next to the camera. Floating is an orb "
+    + "you can drag anywhere. Applies right away."
   private static let sessionFooter =
     "Your microphone gives suggestions the context of what you said; use headphones. "
     + "Changes apply to the next session. The latency log stays in memory."
@@ -38,6 +41,20 @@ struct SettingsView: View {
       }
 
       AssistantSection(model: model)
+
+      Section {
+        Picker("Display", selection: $model.settings.displayMode) {
+          Text("Notch").tag(DisplayMode.notch)
+          Text("Floating").tag(DisplayMode.floating)
+        }
+        .pickerStyle(.segmented)
+      } header: {
+        Text("Display")
+      } footer: {
+        Text(Self.displayFooter)
+          .foregroundStyle(.secondary)
+          .fixedSize(horizontal: false, vertical: true)
+      }
 
       Section {
         Toggle("Also transcribe my microphone", isOn: $model.settings.micLaneEnabled)

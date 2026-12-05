@@ -8,6 +8,8 @@ import Testing
 private let pair = LanguagePair(
   theirs: Locale.Language(identifier: "es"), mine: Locale.Language(identifier: "en"))
 
+private let noContext = ConversationContext()
+
 /// A text stream the test drives chunk by chunk, and records being cancelled.
 private final class StubTextStream: Sendable {
   let stream: AsyncThrowingStream<String, Error>
@@ -113,7 +115,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
   @Test func emitsAResultEachTimeASuggestionCloses() async throws {
     let stub = StubTextStream()
     let assistant = makeAssistant(stubs: [stub])
-    var results = await assistant.suggest(transcript: [], latestRemoteTurn: "¿Quedamos?")
+    var results = await assistant.suggest(context: noContext, latestRemoteTurn: "¿Quedamos?")
       .makeAsyncIterator()
 
     // The reply's text shows before its translation has streamed.
@@ -141,8 +143,8 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     let old = StubTextStream()
     let new = StubTextStream()
     let assistant = makeAssistant(stubs: [old, new])
-    _ = await assistant.suggest(transcript: [], latestRemoteTurn: "Uno")
-    let secondResults = await assistant.suggest(transcript: [], latestRemoteTurn: "Dos")
+    _ = await assistant.suggest(context: noContext, latestRemoteTurn: "Uno")
+    let secondResults = await assistant.suggest(context: noContext, latestRemoteTurn: "Dos")
 
     var oldTerminated = old.terminated.makeAsyncIterator()
     _ = await oldTerminated.next()
@@ -157,7 +159,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     let old = ChunkQueue()
     let new = ChunkQueue()
     let assistant = makeAssistant(streams: [old.stream, new.stream])
-    let oldResults = await assistant.suggest(transcript: [], latestRemoteTurn: "Uno")
+    let oldResults = await assistant.suggest(context: noContext, latestRemoteTurn: "Uno")
 
     // Two results are produced and left unread; only the newest stays buffered.
     await old.send(first)
@@ -165,7 +167,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     await old.send(second)
     try await old.waitForPull(3)
 
-    let newResults = await assistant.suggest(transcript: [], latestRemoteTurn: "Dos")
+    let newResults = await assistant.suggest(context: noContext, latestRemoteTurn: "Dos")
     // Produced after the new call: the source still delivers it, the Assistant must drop it.
     await old.send(terms)
     await old.finish()
@@ -183,7 +185,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
   @Test func refusalClearsWithAnEmptyResultAndSetsLastFailure() async throws {
     let stub = StubTextStream()
     let assistant = makeAssistant(stubs: [stub])
-    var results = await assistant.suggest(transcript: [], latestRemoteTurn: "x")
+    var results = await assistant.suggest(context: noContext, latestRemoteTurn: "x")
       .makeAsyncIterator()
     stub.continuation.yield(first)
     #expect(await results.next()?.suggestions.count == 1)
@@ -200,7 +202,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
   @Test func refusalBeforeAnyOutputYieldsOnlyTheClear() async throws {
     let stub = StubTextStream()
     let assistant = makeAssistant(stubs: [stub])
-    let results = await assistant.suggest(transcript: [], latestRemoteTurn: "x")
+    let results = await assistant.suggest(context: noContext, latestRemoteTurn: "x")
     stub.continuation.finish(throwing: ClaudeError.refused)
     #expect(await collect(results) == [AssistResult()])
   }
@@ -208,7 +210,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
   @Test func failureAfterAResultKeepsItAndSetsLastFailure() async throws {
     let stub = StubTextStream()
     let assistant = makeAssistant(stubs: [stub])
-    var results = await assistant.suggest(transcript: [], latestRemoteTurn: "x")
+    var results = await assistant.suggest(context: noContext, latestRemoteTurn: "x")
       .makeAsyncIterator()
     stub.continuation.yield(first)
     #expect(await results.next()?.suggestions.count == 1)
@@ -222,12 +224,12 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     let failing = StubTextStream()
     let fine = StubTextStream()
     let assistant = makeAssistant(stubs: [failing, fine])
-    let results = await assistant.suggest(transcript: [], latestRemoteTurn: "x")
+    let results = await assistant.suggest(context: noContext, latestRemoteTurn: "x")
     failing.continuation.finish(throwing: ClaudeError.network(code: -1009))
     _ = await collect(results)
     #expect(await assistant.lastFailure == .network(code: -1009))
 
-    let next = await assistant.suggest(transcript: [], latestRemoteTurn: "y")
+    let next = await assistant.suggest(context: noContext, latestRemoteTurn: "y")
     #expect(await assistant.lastFailure == nil)
     fine.continuation.yield(first)
     fine.continuation.finish()
@@ -239,9 +241,9 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     let old = ChunkQueue()
     let new = StubTextStream()
     let assistant = makeAssistant(streams: [old.stream, new.stream])
-    let oldResults = await assistant.suggest(transcript: [], latestRemoteTurn: "Uno")
+    let oldResults = await assistant.suggest(context: noContext, latestRemoteTurn: "Uno")
     try await old.waitForPull(1)
-    let newResults = await assistant.suggest(transcript: [], latestRemoteTurn: "Dos")
+    let newResults = await assistant.suggest(context: noContext, latestRemoteTurn: "Dos")
     // The superseded request fails after the new call; that must not be reported.
     await old.fail(ClaudeError.http(status: 500, type: "api_error", message: "boom"))
     _ = await collect(oldResults)
@@ -258,7 +260,7 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
       recorded.withLock { $0.append((system, messages, schema)) }
       return stub.stream
     }
-    for await _ in await assistant.suggest(transcript: [], latestRemoteTurn: "Hola") {}
+    for await _ in await assistant.suggest(context: noContext, latestRemoteTurn: "Hola") {}
     let requests = recorded.withLock { $0 }
     #expect(requests.count == 1)
     let (system, messages, schema) = try #require(requests.first)
@@ -266,6 +268,6 @@ private let terms = #"],"terms":[{"term":"quedar","explanation":"to meet up"}]}"
     #expect(schema == AssistRequestBuilder.schema)
     #expect(
       messages
-        == AssistRequestBuilder.messages(pair: pair, transcript: [], latestRemoteTurn: "Hola"))
+        == AssistRequestBuilder.messages(pair: pair, context: noContext, latestRemoteTurn: "Hola"))
   }
 }

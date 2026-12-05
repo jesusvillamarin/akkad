@@ -24,10 +24,11 @@ public struct LatencyStat: Sendable, Equatable {
 /// In-memory latency marks, grouped by an id. Nothing is written to disk here; the caller
 /// decides whether to persist a debug log.
 ///
-/// The id is whatever one measurement belongs to: the session marks `committed` and
-/// `firstSuggestionToken` per turn, from the end of speech in the audio, and `translated` per
-/// sentence, each with its own `speechEnded`: when the sentence's last word reached the
-/// transcript. So each event's samples count what it measures.
+/// The id is whatever one measurement belongs to: the session marks `committed` per turn,
+/// from the end of speech in the audio; `firstSuggestionToken` per suggestion request, from
+/// the press of the Suggest button, under the request's own id; and `translated` per
+/// sentence, from when the sentence's last word reached the transcript. Each id has its own
+/// `speechEnded`, so each event's samples count what it measures.
 public actor LatencyLog {
   private var marks: [UUID: [LatencyEvent: ContinuousClock.Instant]] = [:]
 

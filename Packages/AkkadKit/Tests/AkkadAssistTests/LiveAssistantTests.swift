@@ -30,11 +30,12 @@ struct LiveAssistantTests {
     let assistant = Assistant(client: client, pair: pair)
     let turn = "We should refactor the billing service before we ship the new pricing tiers."
     let segment = Segment(speaker: .remote, text: turn, isFinal: true, startedAt: .now)
+    let context = ConversationContext(recent: [segment])
 
     let start = ContinuousClock.now
     var firstSuggestionAfter: Duration?
     var last = AssistResult()
-    for await result in await assistant.suggest(transcript: [segment], latestRemoteTurn: turn) {
+    for await result in await assistant.suggest(context: context, latestRemoteTurn: turn) {
       if firstSuggestionAfter == nil, !result.suggestions.isEmpty {
         firstSuggestionAfter = start.duration(to: .now)
       }
@@ -56,5 +57,27 @@ struct LiveAssistantTests {
       print("live:  - \(suggestion.text) / \(suggestion.translation)")
     }
     for term in last.terms { print("live:  * \(term.term): \(term.explanation)") }
+  }
+
+  @Test(.timeLimit(.minutes(1)))
+  func summarizesRealLinesWithTheHaikuModel() async throws {
+    let key = try #require(try KeychainStore().get(.anthropic), "no anthropic key in Keychain")
+    let models = try await ClaudeModels.list(apiKey: key)
+    #expect(
+      models.contains { $0.id == ConversationSummarizer.model },
+      "\(ConversationSummarizer.model) is not in the model list")
+    let pair = LanguagePair(
+      theirs: Locale.Language(identifier: "en"), mine: Locale.Language(identifier: "es"))
+    let client = ClaudeClient(apiKey: key, model: ConversationSummarizer.model)
+    let summarizer = ConversationSummarizer(client: client, pair: pair)
+    let lines = [
+      ("Hi Ana, we move the launch to March 14th.", Speaker.remote),
+      ("Vale, yo preparo la demo.", Speaker.me),
+      ("Great. Budget is capped at 20k dollars.", Speaker.remote),
+    ].map { Segment(speaker: $0.1, text: $0.0, isFinal: true, startedAt: .now) }
+    await summarizer.absorb(lines)
+    let summary = try #require(await summarizer.summary, "the summary request failed")
+    print("live: summary: \(summary)")
+    #expect(summary.split(whereSeparator: \.isWhitespace).count <= 200)
   }
 }

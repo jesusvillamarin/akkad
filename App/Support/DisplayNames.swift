@@ -27,7 +27,7 @@ enum SupportedLanguage: String, CaseIterable, Identifiable {
 }
 
 extension Locale.Language {
-  /// "EN", "ES": short code for the status bar.
+  /// "EN", "ES": short code for the menu and the status line.
   var shortCode: String {
     (languageCode?.identifier ?? minimalIdentifier).uppercased()
   }
@@ -54,7 +54,7 @@ extension TargetApp {
     }
   }
 
-  /// Short name for the status bar.
+  /// Short name for the status line.
   var shortName: String {
     switch self {
     case .chrome: "Chrome"
@@ -77,7 +77,15 @@ extension Engine {
 }
 
 extension SessionStatus {
-  /// Short status label for the panel.
+  /// Whether Suggest works in this status: the session is running and settled.
+  var acceptsSuggestions: Bool {
+    switch self {
+    case .listening, .waitingForCallApp: true
+    default: false
+    }
+  }
+
+  /// Short status label for the island and the menu.
   var label: String {
     switch self {
     case .idle: "Stopped"

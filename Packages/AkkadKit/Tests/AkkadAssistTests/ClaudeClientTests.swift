@@ -114,6 +114,7 @@ private func client(_ apiKey: String = key) -> ClaudeClient {
   ClaudeClient(apiKey: apiKey, model: "claude-opus-5-5", session: StubURLProtocol.session())
 }
 
+private let noContext = ConversationContext()
 private let system = [SystemBlock(text: "sys", cached: true)]
 private let messages = [ChatMessage.user("hello")]
 
@@ -146,6 +147,26 @@ private let messages = [ChatMessage.user("hello")]
     let request = try #require(StubURLProtocol.requests.first)
     let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
     #expect((body["output_config"] as? [String: Any])?["effort"] as? String == "high")
+  }
+
+  @Test func summarizerUsesItsOwnModelWithoutEffortAndTheClientsKey() async throws {
+    let text = event(
+      "content_block_delta",
+      #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Notes"}}"#)
+    StubURLProtocol.reset(.init(chunks: [start, text, stop("end_turn")]))
+    let pair = LanguagePair(
+      theirs: Locale.Language(identifier: "es"), mine: Locale.Language(identifier: "en"))
+    let summarizer = ConversationSummarizer(client: client().with(effort: .high), pair: pair)
+    await summarizer.absorb([Segment(speaker: .remote, text: "Hola", startedAt: .now)])
+    #expect(await summarizer.summary == "Notes")
+    let request = try #require(StubURLProtocol.requests.first)
+    let body = try #require(JSONSerialization.jsonObject(with: request.body) as? [String: Any])
+    #expect(body["model"] as? String == ConversationSummarizer.model)
+    #expect(body["output_config"] == nil)
+    #expect(body["fallbacks"] == nil)
+    let headers = Dictionary(
+      uniqueKeysWithValues: request.headers.map { ($0.key.lowercased(), $0.value) })
+    #expect(headers["x-api-key"] == key)
   }
 
   @Test func haikuGetsNoFallbackBetaHeader() async throws {
@@ -203,12 +224,12 @@ private let messages = [ChatMessage.user("hello")]
     let pair = LanguagePair(
       theirs: Locale.Language(identifier: "es"), mine: Locale.Language(identifier: "en"))
     let assistant = Assistant(client: client(), pair: pair)
-    for await _ in await assistant.suggest(transcript: [], latestRemoteTurn: "Hola") {}
+    for await _ in await assistant.suggest(context: noContext, latestRemoteTurn: "Hola") {}
     let request = try #require(StubURLProtocol.requests.first)
     #expect(
       request.body
         == AssistRequestBuilder.body(
-          model: "claude-opus-5-5", pair: pair, transcript: [], latestRemoteTurn: "Hola"))
+          model: "claude-opus-5-5", pair: pair, context: noContext, latestRemoteTurn: "Hola"))
   }
 
   @Test func streamsOnlyTextDeltasInOrder() async throws {
@@ -272,7 +293,7 @@ private let messages = [ChatMessage.user("hello")]
       theirs: Locale.Language(identifier: "es"), mine: Locale.Language(identifier: "en"))
     let assistant = Assistant(client: client(), pair: pair)
     var results: [AssistResult] = []
-    for await result in await assistant.suggest(transcript: [], latestRemoteTurn: "Hola") {
+    for await result in await assistant.suggest(context: noContext, latestRemoteTurn: "Hola") {
       results.append(result)
     }
     #expect(results.isEmpty)

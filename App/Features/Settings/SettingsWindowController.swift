@@ -2,7 +2,7 @@ import AppKit
 import SwiftUI
 
 /// The Settings window. An AppKit window owned by `AppModel` (not a SwiftUI `Settings` scene)
-/// so it opens from the panel and from `AppModel.start` alike, and comes to the front even
+/// so it opens from the island and from `AppModel.start` alike, and comes to the front even
 /// though Akkad has no Dock icon.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
@@ -32,7 +32,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     window.makeKeyAndOrderFront(nil)
   }
 
-  /// Hands focus back to the app the user came from (the call), without hiding the panel.
+  /// Hands focus back to the app the user came from (the call), without hiding the island.
   /// Only when Akkad is still active: if the user already switched to another app, focus
   /// stays there.
   func windowWillClose(_ notification: Notification) {
