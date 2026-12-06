@@ -140,8 +140,8 @@ enum Lane {
   /// Feeds the remote lane's (padded) audio to its STT input and to a pause detector. Each
   /// pause event is reported with the instant the last speech chunk ended, so latency is
   /// measured from the real end of speech, not from when the silence was noticed. Finishes
-  /// the STT input when the audio ends. Also meters the audio for the orb: `onLevel` gets the
-  /// smoothed level when it changed, at most every 50 ms (by `now`). It runs after the audio
+  /// the STT input when the audio ends. Also meters the audio for the orb: `onLevels` gets the
+  /// smoothed level and bands when they changed, at most every 50 ms (by `now`). It runs after the audio
   /// went to the STT and the detector, and must not block (the audio never waits on the UI).
   /// `onPause` must not block either: the session hands the events to the main actor through
   /// a stream, so a busy UI delays their handling but never the audio.
@@ -149,7 +149,7 @@ enum Lane {
     _ audio: AsyncStream<AudioChunk>,
     into stt: AsyncStream<AudioChunk>.Continuation,
     now: @Sendable () -> ContinuousClock.Instant,
-    onLevel: @Sendable (Float) -> Void,
+    onLevels: @Sendable (LaneLevels) -> Void,
     onPause: @Sendable (PauseEvent, ContinuousClock.Instant?) -> Void
   ) async {
     var detector = PauseDetector()
@@ -161,7 +161,7 @@ enum Lane {
         speechEnd = chunk.time + .nanoseconds(Int64((chunk.durationSeconds * 1e9).rounded()))
       }
       let event = detector.feed(chunk)
-      if let level = levels.feed(chunk, now: now()) { onLevel(level) }
+      if let value = levels.feed(chunk, now: now()) { onLevels(value) }
       if let event { onPause(event, speechEnd) }
     }
     stt.finish()

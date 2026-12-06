@@ -1,3 +1,4 @@
+import AkkadCore
 import AkkadSession
 import SwiftUI
 
@@ -16,6 +17,8 @@ extension AnyTransition {
 /// saying and isn't a sentence yet) comes last.
 struct LiveTranscript: View {
   let state: SessionState
+  /// The user's language, which names the speakers.
+  let language: Locale.Language
   /// Shown while there is nothing yet.
   let placeholder: String
   /// More lines than fit: the rest is clipped, so this only bounds the layout work.
@@ -30,9 +33,11 @@ struct LiveTranscript: View {
         Text(placeholder)
           .font(.system(size: 14))
           .foregroundStyle(.tertiary)
+          .frame(maxWidth: .infinity)
+          .frame(height: IslandMetrics.transcriptHeight * 0.6)
       }
       ForEach(lines) { line in
-        TranscriptLineView(line: line)
+        TranscriptLineView(line: line, language: language)
           .transition(.islandLine)
       }
       if !pending.isEmpty {
@@ -48,7 +53,7 @@ struct LiveTranscript: View {
     .mask(alignment: .top) {
       VStack(spacing: 0) {
         LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-          .frame(height: 24)
+          .frame(height: 16)
         Color.black
       }
     }
@@ -63,6 +68,7 @@ struct LiveTranscript: View {
 /// until the user scrolls up to read.
 struct ExpandedTranscript: View {
   let state: SessionState
+  let language: Locale.Language
   let placeholder: String
   @State private var position = ScrollPosition(edge: .bottom)
 
@@ -76,7 +82,7 @@ struct ExpandedTranscript: View {
             .foregroundStyle(.tertiary)
         }
         ForEach(state.lines) { line in
-          TranscriptLineView(line: line)
+          TranscriptLineView(line: line, language: language)
         }
         if !state.pendingRemoteText.isEmpty {
           PendingLine(text: state.pendingRemoteText)
@@ -106,44 +112,45 @@ struct ExpandedTranscript: View {
   }
 }
 
-/// One line of the conversation. The other person's: the translation in 18 pt and the
-/// original in 14 pt, dimmer, under it. The user's own: the original only, right-aligned and
-/// tinted.
+/// One line of the conversation, with who said it. The other person's: "Them: " and the
+/// translation in 18 pt, with the original in 14 pt, dimmer, under it. The user's own (only
+/// with the microphone lane on): "You: " and what they said, quieter, as there is nothing to
+/// translate. Both names are in the user's language (`SpeakerLabel`).
 struct TranscriptLineView: View {
   let line: TranscriptLine
-
-  /// The user's lane takes the orb's "me" hue.
-  private static let mine = Color(.sRGB, red: 1, green: 0.55, blue: 0.5)
+  let language: Locale.Language
 
   var body: some View {
-    switch line.speaker {
-    case .remote:
-      VStack(alignment: .leading, spacing: 2) {
-        if let translation = line.translation {
-          Text(translation)
-            .font(.system(size: 18, weight: .medium))
-            .foregroundStyle(.primary)
-        } else {
-          // Translating.
-          Text("…")
-            .font(.system(size: 18, weight: .medium))
-            .foregroundStyle(.tertiary)
-        }
+    VStack(alignment: .leading, spacing: 2) {
+      switch line.speaker {
+      case .remote:
+        Text("\(name) \(translation)")
+          .font(.system(size: 18, weight: .semibold))
+          .foregroundStyle(.primary)
         Text(line.original)
           .font(.system(size: 14))
           .foregroundStyle(.secondary)
+      case .me:
+        Text("\(name) \(Text(line.original).foregroundStyle(.primary.opacity(0.8)))")
+          .font(.system(size: 15, weight: .medium))
       }
-      .frame(maxWidth: .infinity, alignment: .leading)
-      .fixedSize(horizontal: false, vertical: true)
-    case .me:
-      Text(line.original)
-        .font(.system(size: 15))
-        .foregroundStyle(Self.mine)
-        .multilineTextAlignment(.trailing)
-        .frame(maxWidth: .infinity, alignment: .trailing)
-        .padding(.leading, 48)
-        .fixedSize(horizontal: false, vertical: true)
     }
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .fixedSize(horizontal: false, vertical: true)
+  }
+
+  /// "Ellos:" in the colour of that speaker's wave.
+  private var name: Text {
+    Text("\(SpeakerLabel.text(for: line.speaker, in: language)):")
+      .foregroundStyle(line.speaker == .me ? Color.pink : Color.blue)
+  }
+
+  /// The translation, or an ellipsis while it is on its way.
+  private var translation: Text {
+    guard let translation = line.translation else {
+      return Text(verbatim: "…").foregroundStyle(.tertiary)
+    }
+    return Text(verbatim: translation)
   }
 }
 

@@ -351,6 +351,9 @@ private final class FakeSummarizer: SummarizerProtocol {
 
 // MARK: - Harness
 
+/// Levels as an audio pump would publish them for loud speech.
+private let loud = LaneLevels(level: 0.9, bands: AudioBands(low: 0.4, mid: 0.8, high: 0.6))
+
 private let english = Locale.Language(identifier: "en")
 private let spanish = Locale.Language(identifier: "es")
 
@@ -390,6 +393,14 @@ private struct Harness {
 
   func loudChunk() -> AudioChunk {
     AudioChunk(samples: [Int16](repeating: 8000, count: 1600), sampleRate: 16_000, time: clock.now)
+  }
+
+  /// 100 ms of a loud 900 Hz tone: speech-like energy in the mid band.
+  func voiceChunk() -> AudioChunk {
+    let samples = (0..<1600).map { index in
+      Int16((8000 * sin(2 * Double.pi * 900 * Double(index) / 16_000)).rounded())
+    }
+    return AudioChunk(samples: samples, sampleRate: 16_000, time: clock.now)
   }
 
   /// Sends one speech chunk to the remote lane and waits until its STT got it.
@@ -615,44 +626,75 @@ private func suggestions(_ texts: String...) -> AssistResult {
     #expect(h.state.micLevel == 0)
   }
 
+  @Test func bandsFollowEachLaneAndResetOnStop() async throws {
+    let h = Harness()
+    try await h.session.start()
+    #expect(await eventually { h.micSTT.runCount == 1 })
+    #expect(h.state.remoteBands == .zero)
+    #expect(h.state.micBands == .zero)
+
+    h.remote.send(h.voiceChunk())
+    #expect(await eventually { h.state.remoteBands.mid > 0.9 })
+    #expect(h.state.micBands == .zero)
+    h.mic.send(h.voiceChunk())
+    #expect(await eventually { h.state.micBands.mid > 0.9 })
+
+    await h.session.stop()
+    #expect(h.state.remoteBands == .zero)
+    #expect(h.state.micBands == .zero)
+    await settle()
+    #expect(h.state.remoteBands == .zero)
+    #expect(h.state.micBands == .zero)
+  }
+
   @Test func noLevelIsWrittenForAStaleRunOrAfterStop() async throws {
     let h = Harness()
     try await h.session.start()
     // A level of an older run (a start before this one) is ignored while running...
-    h.session.publishLevel(0.9, lane: .remote, run: 0)
-    h.session.publishLevel(0.9, lane: .mic, run: 0)
+    h.session.publishLevels(loud, lane: .remote, run: 0)
+    h.session.publishLevels(loud, lane: .mic, run: 0)
     #expect(h.state.remoteLevel == 0)
     #expect(h.state.micLevel == 0)
+    #expect(h.state.remoteBands == .zero)
 
     // ...and one still in flight when the session stops never lands.
-    h.remote.send(h.loudChunk())
-    h.mic.send(h.loudChunk())
+    h.remote.send(h.voiceChunk())
+    h.mic.send(h.voiceChunk())
     await h.session.stop()
     await settle()
     #expect(h.state.remoteLevel == 0)
     #expect(h.state.micLevel == 0)
     for run in 0...3 {
-      h.session.publishLevel(0.9, lane: .remote, run: run)
-      h.session.publishLevel(0.9, lane: .mic, run: run)
+      h.session.publishLevels(loud, lane: .remote, run: run)
+      h.session.publishLevels(loud, lane: .mic, run: run)
     }
     #expect(h.state.remoteLevel == 0)
     #expect(h.state.micLevel == 0)
+    #expect(h.state.remoteBands == .zero)
+    #expect(h.state.micBands == .zero)
   }
 
   @Test func noMicLevelIsWrittenAfterTheMicCaptureEnded() async throws {
     let h = Harness()
     try await h.session.start()
     #expect(await eventually { h.micSTT.runCount == 1 })
+    h.mic.send(h.voiceChunk())
+    #expect(await eventually { h.state.micBands.mid > 0.9 })
     await h.mic.stop()
     #expect(await eventually { !h.state.isMicAvailable })
-    // A level still buffered for the mic lane lands after the reset to 0: it is dropped,
+    // The capture's end resets the mic lane's levels and bands...
+    #expect(h.state.micLevel == 0)
+    #expect(h.state.micBands == .zero)
+    // ...and a level still buffered for the mic lane lands after that reset: it is dropped,
     // while the remote lane of the same run keeps publishing.
     for run in 0...3 {
-      h.session.publishLevel(0.9, lane: .mic, run: run)
-      h.session.publishLevel(0.9, lane: .remote, run: run)
+      h.session.publishLevels(loud, lane: .mic, run: run)
+      h.session.publishLevels(loud, lane: .remote, run: run)
     }
     #expect(h.state.micLevel == 0)
+    #expect(h.state.micBands == .zero)
     #expect(h.state.remoteLevel == 0.9)
+    #expect(h.state.remoteBands == loud.bands)
   }
 
   @Test func audioReachesTheSTTWhileTheMainActorIsBusy() async throws {

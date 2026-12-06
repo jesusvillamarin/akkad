@@ -11,12 +11,27 @@ import SwiftUI
 enum IslandLayout: Equatable, Sendable {
   /// Just the orb.
   case collapsed
-  /// A capsule of fixed height with the latest lines, subtitle style.
+  /// A card of fixed height under the orb with the latest lines, subtitle style.
   case live
   /// The full history of the session, scrollable.
   case expanded
   /// The say-it text field under the latest lines.
   case typing
+}
+
+/// How the island hangs from its orb, decided by the window's controller from where the orb
+/// is on screen.
+struct IslandPose: Equatable, Sendable {
+  /// At the notch: black glass. Anywhere else: regular Liquid Glass.
+  var isDocked = true
+  /// A low orb opens the card above itself instead of below.
+  var growsUpward = false
+  /// How far sideways the open card sits from centred on the resting orb, to stay on screen.
+  var shift: CGFloat = 0
+}
+
+extension EnvironmentValues {
+  @Entry var islandPose = IslandPose()
 }
 
 /// Every measurement of the island in one place: the view lays itself out with them and the
@@ -25,45 +40,48 @@ enum IslandLayout: Equatable, Sendable {
 /// spring finishes.
 enum IslandMetrics {
   static let width: CGFloat = 560
-  /// The collapsed island: the orb with a little glass around it.
-  static let collapsedSide: CGFloat = 44
-  static let orbDiameter: CGFloat = 32
-  /// Space between the island's edge and its content.
+  /// The resting island: the orb alone in a square with room for its glow.
+  static let restingSide = 2 * IslandPlacement.orbInset
+  /// The orb, the same size alone and at the top of the open card.
+  static let orbDiameter = IslandPlacement.orbDiameter
+  /// The card's first row (its last, when it grew upward): the orb in the middle and two
+  /// controls on each side, level with the orb's centre.
+  static let headerHeight: CGFloat = 104
+  /// Space between the card's edges and its content.
   static let padding: CGFloat = 16
-  static let columnGap: CGFloat = 14
   static let rowGap: CGFloat = 8
   /// The transcript's window in Live: room for 4 text rows (two remote sentences, each a
-  /// translation over its original) or 3 plus the grey line. Equals the controls column.
-  static let transcriptHeight: CGFloat = 116
-  static let controlSize: CGFloat = 26
-  static let controlGap: CGFloat = 4
+  /// translation over its original) or 3 plus the grey line.
+  static let transcriptHeight: CGFloat = 148
+  static let controlSize: CGFloat = 30
+  static let controlGap: CGFloat = 6
+  static let statusLineHeight: CGFloat = 18
   static let chipRowHeight: CGFloat = 28
   static let fieldHeight: CGFloat = 40
   /// The say-it card: a status line, what was said and up to 3 lines at 22 pt.
   static let cardHeight: CGFloat = 128
-  static let expandedHeight: CGFloat = 420
-  /// Between the island and the suggestion bubbles under it.
+  static let expandedHeight: CGFloat = 480
+  /// Between the card and the suggestion bubbles beyond it.
   static let bubbleGap: CGFloat = 8
   /// A suggestion bubble: 2 lines of reply and 2 of translation, at most.
   static let bubbleHeight: CGFloat = 88
   static let noticeHeight: CGFloat = 36
+  static let cornerRadius: CGFloat = 32
+  /// At the notch the card's top corners are tighter, so it reads as coming out of it.
+  static let dockedTopRadius: CGFloat = 14
 
   static let spring = Animation.spring(duration: 0.45, bounce: 0.2)
 
-  static func cornerRadius(for layout: IslandLayout) -> CGFloat {
-    layout == .collapsed ? collapsedSide / 2 : 32
-  }
-
-  /// The island's size, without the suggestion bubbles under it. Term chips and the say-it
+  /// The island's size, without the suggestion bubbles beyond it. Term chips and the say-it
   /// card add a row to Live and Typing; Expanded gives them room inside its fixed height.
   static func size(layout: IslandLayout, hasTerms: Bool, hasCard: Bool) -> CGSize {
     switch layout {
     case .collapsed:
-      return CGSize(width: collapsedSide, height: collapsedSide)
+      return CGSize(width: restingSide, height: restingSide)
     case .expanded:
       return CGSize(width: width, height: expandedHeight)
     case .live, .typing:
-      var height = padding * 2 + transcriptHeight
+      var height = headerHeight + transcriptHeight + padding
       if hasTerms { height += rowGap + chipRowHeight }
       if layout == .typing { height += rowGap + fieldHeight }
       if hasCard { height += rowGap + cardHeight }
@@ -71,7 +89,14 @@ enum IslandMetrics {
     }
   }
 
-  /// The room the suggestion bubbles (and a notice) need under the island, gap included.
+  /// The most room the island can ask for, bubbles included: which way it grows from a moved
+  /// orb is chosen for this, so nothing it shows later ends up off the screen.
+  static var tallestIsland: CGFloat {
+    expandedHeight
+      + bubbleZoneHeight(count: AssistRequestBuilder.maxSuggestions, hasNotice: true)
+  }
+
+  /// The room the suggestion bubbles (and a notice) need beyond the card, gap included.
   static func bubbleZoneHeight(count: Int, hasNotice: Bool) -> CGFloat {
     let rows = count + (hasNotice ? 1 : 0)
     guard rows > 0 else { return 0 }
@@ -83,30 +108,54 @@ enum IslandMetrics {
 
 // MARK: Glass
 
-extension EnvironmentValues {
-  /// The point of its window the island is pinned to: top centre in notch mode, the orb's
-  /// corner in floating mode. The window grows and shrinks around that point, so the island
-  /// never moves when the window resizes. In floating mode the island mirrors its layout to
-  /// match: the orb sits in that corner and the island (and its bubbles) grow away from it.
-  @Entry var islandAnchor = Alignment.top
-}
-
-/// The island's surface: Liquid Glass, or an opaque window-coloured fill under Reduce
-/// Transparency.
+/// The island's surface. At the notch it is black glass: Liquid Glass over a black ground,
+/// solid at the top so it blends with the notch's hardware and a little of the call showing
+/// through lower down, with the dark appearance and brighter greys for the quieter text.
+/// Anywhere else it is regular Liquid Glass. The two crossfade as the island leaves or rejoins
+/// the notch. Under Reduce Transparency both are opaque.
 private struct IslandGlass<S: InsettableShape>: ViewModifier {
   let shape: S
   let isInteractive: Bool
+  @Environment(\.islandPose) private var pose
   @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+  @Environment(\.colorScheme) private var colorScheme
+
+  /// Opaque where it meets the notch.
+  private static var blackGround: LinearGradient {
+    LinearGradient(
+      stops: [
+        .init(color: .black, location: 0), .init(color: .black.opacity(0.9), location: 0.35),
+        .init(color: .black.opacity(0.82), location: 1),
+      ], startPoint: .top, endPoint: .bottom)
+  }
 
   func body(content: Content) -> some View {
+    surface(textStyled(content))
+      .environment(\.colorScheme, pose.isDocked ? .dark : colorScheme)
+      .animation(.easeInOut(duration: 0.3), value: pose.isDocked)
+  }
+
+  /// On black, the system's dimmer greys fall too low to read at a glance during a call.
+  private func textStyled(_ content: Content) -> some View {
+    let isDocked = pose.isDocked
+    return content.foregroundStyle(
+      isDocked ? AnyShapeStyle(.white) : AnyShapeStyle(.primary),
+      isDocked ? AnyShapeStyle(.white.opacity(0.68)) : AnyShapeStyle(.secondary),
+      isDocked ? AnyShapeStyle(.white.opacity(0.48)) : AnyShapeStyle(.tertiary))
+  }
+
+  @ViewBuilder
+  private func surface(_ content: some View) -> some View {
     if reduceTransparency {
       content
-        .background(shape.fill(Color(nsColor: .windowBackgroundColor)))
+        .background(
+          shape.fill(pose.isDocked ? Color(white: 0.05) : Color(nsColor: .windowBackgroundColor))
+        )
         .overlay(shape.strokeBorder(.primary.opacity(0.15), lineWidth: 0.5))
-    } else if isInteractive {
-      content.glassEffect(.regular.interactive(), in: shape)
     } else {
-      content.glassEffect(.regular, in: shape)
+      content
+        .glassEffect(isInteractive ? .regular.interactive() : .regular, in: shape)
+        .background(shape.fill(Self.blackGround).opacity(pose.isDocked ? 1 : 0))
     }
   }
 }
@@ -133,12 +182,16 @@ struct IslandInputs {
   var isRunning = true
   var isBusy = false
   var isDictating = false
+  /// The drops are merged into one bubble, as the card opens out of it or closes into it.
+  var isGathering = false
   /// Why the last Start did nothing, for the attention area.
   var setupMessage: String?
   /// "Listening · Chrome · EN → ES · On-device", under the orb in Expanded.
   var statusLine = ""
   /// The user's language, for the say-it field's prompt.
   var myLanguage: String
+  /// The user's language, for the names the transcript gives each speaker.
+  var userLanguage = Locale.Language(identifier: "en")
   var hasAnthropicKey = true
   var sayItHelp = "Say it for me"
   /// Replies of the last request and the ones already copied (they fade away).
@@ -167,7 +220,7 @@ struct IslandInputs {
   }
 }
 
-/// A drag of the floating orb, which moves the island's window.
+/// A drag of the orb or the card, which moves the island.
 enum IslandDragPhase {
   /// The press moved past the tap threshold.
   case began
@@ -178,6 +231,8 @@ enum IslandDragPhase {
 /// What the island's buttons and gestures do. Previews and renders use `none`.
 struct IslandActions {
   var tap: @MainActor () -> Void = {}
+  /// A click on the orb: opens the card, or closes it again.
+  var orbTap: @MainActor () -> Void = {}
   var suggest: @MainActor () -> Void = {}
   var toggleSayIt: @MainActor () -> Void = {}
   var togglePlayback: @MainActor () -> Void = {}
@@ -190,19 +245,18 @@ struct IslandActions {
   var dismissSayItCard: @MainActor () -> Void = {}
   var dismissMuteTip: @MainActor () -> Void = {}
   var setHovered: @MainActor (Bool) -> Void = { _ in }
-  /// Floating mode only: dragging the orb moves the window. Nil makes the orb part of the
-  /// island's tap area, as in notch mode.
-  var drag: (@MainActor (IslandDragPhase) -> Void)?
+  var drag: @MainActor (IslandDragPhase) -> Void = { _ in }
 
   static let none = IslandActions()
 }
 
 // MARK: The island
 
-/// The island (design "The island"): a Dynamic-Island-like glass capsule with the
-/// conversation (translation big, original small), the orb, the controls, on-demand
-/// suggestions and the say-it field. Collapsed it is only the orb; it grows into a capsule
-/// when there is speech and into the full history when tapped, all as one glass shape.
+/// The island (design "The island"): at rest only the orb, floating with its own light. When
+/// someone speaks, a card grows out of it with the orb at its top, the conversation under it
+/// (who said it and the translation big, the original small), the controls either side of the
+/// orb, and on-demand suggestions, term notes and the say-it field. A click opens the whole
+/// history; the orb or the card drags the island anywhere, and back to the notch.
 ///
 /// A thin wrapper: it connects `AppModel` to `IslandSurface`, which takes plain values.
 struct IslandView: View {
@@ -226,9 +280,11 @@ extension IslandInputs {
       isRunning: model.isRunning,
       isBusy: model.isBusy,
       isDictating: model.isDictating,
+      isGathering: model.isIslandGathering,
       setupMessage: model.setupMessage,
       statusLine: Self.statusLine(model: model),
       myLanguage: settings.languagePair.mine.setupName,
+      userLanguage: settings.languagePair.mine,
       hasAnthropicKey: model.hasKey(.anthropic),
       sayItHelp: model.sayItHint,
       suggestions: model.visibleSuggestions,
@@ -260,12 +316,9 @@ extension IslandInputs {
 extension IslandActions {
   @MainActor
   init(model: AppModel) {
-    var drag: (@MainActor (IslandDragPhase) -> Void)?
-    if model.settings.displayMode == .floating {
-      drag = { model.islandDragged($0) }
-    }
     self.init(
       tap: { model.islandTapped() },
+      orbTap: { model.islandOrbTapped() },
       suggest: { model.requestSuggestions() },
       toggleSayIt: {
         if model.islandLayout == .typing {
@@ -292,7 +345,7 @@ extension IslandActions {
       dismissSayItCard: { model.dismissSayItCard() },
       dismissMuteTip: { model.dismissMuteTip() },
       setHovered: { model.setIslandHovered($0) },
-      drag: drag)
+      drag: { model.islandDragged($0) })
   }
 }
 
@@ -342,60 +395,67 @@ private struct IslandWatchers: ViewModifier {
   }
 }
 
-/// The island drawn from plain values. Pinned to the window's `islandAnchor` (top centre by
-/// default), so it fills whatever window it is hosted in; the window follows `IslandMetrics`.
-///
-/// The orb sits in the anchor's corner: top-leading for a top-centre or top-leading anchor,
-/// and mirrored for the others (controls on the far side, the extra rows and the bubbles
-/// above the island when the orb is at the bottom), so a floating orb stays where it is on
-/// screen whichever way the island opens. Text stays leading-aligned.
+/// The island drawn from plain values, filling whatever window it is hosted in: the window
+/// follows `IslandMetrics` and is pinned to the orb (`IslandPlacement.windowFrame`), so the
+/// island hangs from the window's top centre, or from its bottom centre when it grew upward.
+/// The orb is drawn there in every layout, and the card grows out of it.
 struct IslandSurface: View {
   let inputs: IslandInputs
   let actions: IslandActions
-  @Environment(\.islandAnchor) private var anchor
-  @State private var isIslandHovered = false
+  @Environment(\.islandPose) private var pose
+  @State private var isCardHovered = false
+  @State private var isOrbHovered = false
   @State private var areBubblesHovered = false
   /// Kept when the field closes without submitting (for example a click into Meet).
   @State private var draft = ""
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var layout: IslandLayout { inputs.layout }
-
-  /// The orb is at the island's trailing edge (the island opened to the left of it).
-  private var isOrbTrailing: Bool { anchor.horizontal == .trailing }
-  /// The orb is at the island's bottom edge (the island opened upward).
-  private var isOrbAtBottom: Bool { anchor.vertical == .bottom }
-  /// The island's corner the orb sits in.
-  private var orbCorner: Alignment {
-    Alignment(
-      horizontal: isOrbTrailing ? .trailing : .leading, vertical: isOrbAtBottom ? .bottom : .top)
-  }
+  private var isOpen: Bool { layout != .collapsed }
+  private var isUpward: Bool { pose.growsUpward }
+  /// The window's edge the island hangs from.
+  private var edge: Alignment { isUpward ? .bottom : .top }
+  private var edgeInset: Edge.Set { isUpward ? .bottom : .top }
 
   private var hasBubbles: Bool {
     inputs.shownSuggestions.contains { !inputs.usedSuggestions.contains($0.text) }
       || inputs.shownNotice != nil
   }
 
-  /// One value for everything that changes the island's frame or corners.
+  private var isHovered: Bool { isCardHovered || isOrbHovered || areBubblesHovered }
+
+  /// One value for everything that changes the card's frame.
   private struct FrameKey: Equatable {
     var layout: IslandLayout
     var size: CGSize
   }
 
   var body: some View {
-    // The bubbles grow away from the orb: under the island, or above it when the orb is at
-    // the bottom. The island keeps its place in the stack either way, so it is never rebuilt.
-    VStack(spacing: IslandMetrics.bubbleGap) {
-      if isOrbAtBottom { bubbles }
-      island
-      if !isOrbAtBottom { bubbles }
+    ZStack(alignment: edge) {
+      // The bubbles grow away from the orb: under the card, or above it when it grew upward.
+      VStack(spacing: IslandMetrics.bubbleGap) {
+        if isUpward { bubbles }
+        if isOpen {
+          card.transition(growOut)
+        }
+        if !isUpward { bubbles }
+      }
+      .offset(x: pose.shift)
+      orb
     }
-    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: anchor)
-    .onChange(of: isIslandHovered || areBubblesHovered) { _, isHovered in
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
+    .animation(
+      reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
+      value: FrameKey(layout: layout, size: inputs.size)
+    )
+    .onChange(of: isHovered) { _, isHovered in
       actions.setHovered(isHovered)
     }
-    // The bubbles can leave under the pointer (✕, the last reply copied), and a hover that
-    // never ends would keep the island from collapsing.
+    // The card and the bubbles can leave under the pointer, and a hover that never ends would
+    // keep the island from collapsing.
+    .onChange(of: isOpen) { _, isOpen in
+      if !isOpen { isCardHovered = false }
+    }
     .onChange(of: hasBubbles) { _, hasBubbles in
       if !hasBubbles { areBubblesHovered = false }
     }
@@ -410,81 +470,112 @@ struct IslandSurface: View {
     .onHover { areBubblesHovered = $0 }
   }
 
-  // MARK: Island
+  // MARK: Orb
 
-  private var island: some View {
+  /// One orb for every layout: it keeps its identity (and its motion) as the card comes and
+  /// goes. At rest it is alone; open it sits at the card's top.
+  private var orb: some View {
+    IslandOrb(
+      state: inputs.state, status: inputs.status, isDictating: inputs.isDictating,
+      diameter: IslandMetrics.orbDiameter, takesClicks: !isOpen, gathered: inputs.isGathering
+    )
+    .frame(width: IslandMetrics.restingSide, height: IslandMetrics.restingSide)
+    .modifier(
+      // At rest its whole light is the handle; in the card, the circle itself.
+      IslandHandle(
+        area: Circle().inset(by: isOpen ? 10 : 6), actions: actions, tap: actions.orbTap)
+    )
+    .onHover { isOrbHovered = $0 }
+    // `restingSide` is centred on the orb, which sits `orbInset` from the edge.
+    .padding(edgeInset, IslandPlacement.orbInset - IslandMetrics.restingSide / 2)
+    .offset(x: isOpen ? pose.shift : 0)
+    .accessibilityAction(named: accessibilityActionName) { actions.tap() }
+  }
+
+  // MARK: Card
+
+  private var cardShape: UnevenRoundedRectangle {
+    let radius = IslandMetrics.cornerRadius
+    let top = pose.isDocked ? IslandMetrics.dockedTopRadius : radius
+    return UnevenRoundedRectangle(
+      topLeadingRadius: top, bottomLeadingRadius: radius, bottomTrailingRadius: radius,
+      topTrailingRadius: top, style: .continuous)
+  }
+
+  private var card: some View {
     let size = inputs.size
-    let shape = RoundedRectangle(
-      cornerRadius: IslandMetrics.cornerRadius(for: layout), style: .continuous)
-    return ZStack(alignment: orbCorner) {
-      if layout != .collapsed {
-        content.transition(.opacity)
-      }
-      // One orb for every layout, so it travels instead of being swapped.
-      IslandOrb(
-        state: inputs.state, status: inputs.status, isDictating: inputs.isDictating,
-        diameter: IslandMetrics.orbDiameter
-      )
-      .modifier(OrbHandle(tap: actions.tap, drag: actions.drag))
-      .padding(layout == .collapsed ? orbInset : IslandMetrics.padding)
-    }
-    .frame(width: size.width, height: size.height, alignment: orbCorner)
-    .clipShape(shape)
-    .islandGlass(in: shape)
-    .contentShape(shape)
-    .onHover { isIslandHovered = $0 }
-    .onTapGesture { actions.tap() }
-    .animation(
-      reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
-      value: FrameKey(layout: layout, size: size)
-    )
-    .accessibilityElement(children: .contain)
-    .accessibilityAction(
-      named: layout == .collapsed ? "Open" : layout == .expanded ? "Collapse" : "Expand"
-    ) {
-      actions.tap()
-    }
+    let shape = cardShape
+    return
+      content
+      .modifier(RevealFade())
+      .frame(width: size.width, height: size.height, alignment: edge)
+      .clipShape(shape)
+      .islandGlass(in: shape)
+      .modifier(IslandHandle(area: shape, actions: actions, tap: actions.tap))
+      .onHover { isCardHovered = $0 }
+      .accessibilityElement(children: .contain)
+      .accessibilityAction(named: accessibilityActionName) { actions.tap() }
   }
 
-  private var orbInset: CGFloat {
-    (IslandMetrics.collapsedSide - IslandMetrics.orbDiameter) / 2
+  private var accessibilityActionName: String {
+    layout == .collapsed ? "Open" : layout == .expanded ? "Collapse" : "Expand"
   }
 
-  /// Everything but the orb. In Expanded it fills the island; otherwise its rows have fixed
-  /// heights, so the island's size follows `IslandMetrics`. The orb's row comes first, or last
-  /// when the orb is at the bottom, with the other rows on the far side of it.
+  /// The card grows out of the bubble the drops merged into, from the inside out, and shrinks
+  /// back into it.
+  private var growOut: AnyTransition {
+    guard !reduceMotion else { return .opacity }
+    let size = inputs.size
+    // The orb's centre in the card's own space: centred unless the card slid aside to stay on
+    // screen, and `orbInset` from the edge it grows away from.
+    let anchor = CGPoint(
+      x: size.width / 2 - pose.shift,
+      y: isUpward ? size.height - IslandPlacement.orbInset : IslandPlacement.orbInset)
+    let topRadius = pose.isDocked ? IslandMetrics.dockedTopRadius : IslandMetrics.cornerRadius
+    func reveal(_ progress: CGFloat) -> BubbleReveal {
+      BubbleReveal(
+        progress: progress, anchor: anchor, topRadius: topRadius,
+        bottomRadius: IslandMetrics.cornerRadius)
+    }
+    return .modifier(active: reveal(0), identity: reveal(1))
+  }
+
+  /// Everything in the card but the orb: the orb's row with the controls, then the
+  /// conversation and the extra rows. Mirrored when the card grew upward. In Expanded it fills
+  /// the card; otherwise its rows have fixed heights, so the card's size follows
+  /// `IslandMetrics`.
   private var content: some View {
-    VStack(alignment: .leading, spacing: IslandMetrics.rowGap) {
-      if isOrbAtBottom { extraRows(nearestLast: true) }
-      orbRow
-      if !isOrbAtBottom { extraRows(nearestLast: false) }
+    VStack(spacing: 0) {
+      if isUpward {
+        VStack(spacing: IslandMetrics.rowGap) {
+          extraRows(nearestLast: true)
+          main
+          if layout == .expanded { statusLine }
+        }
+        .padding(.top, IslandMetrics.padding)
+        header
+      } else {
+        header
+        VStack(spacing: IslandMetrics.rowGap) {
+          if layout == .expanded { statusLine }
+          main
+          extraRows(nearestLast: false)
+        }
+        .padding(.bottom, IslandMetrics.padding)
+      }
     }
-    .padding(IslandMetrics.padding)
-    .frame(
-      maxWidth: .infinity, maxHeight: .infinity,
-      alignment: isOrbAtBottom ? .bottomLeading : .topLeading
-    )
+    .padding(.horizontal, IslandMetrics.padding)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
   }
 
-  /// The orb's space, the transcript and the controls, with the controls on the side away
-  /// from the orb.
-  private var orbRow: some View {
-    HStack(alignment: isOrbAtBottom ? .bottom : .top, spacing: IslandMetrics.columnGap) {
-      if isOrbTrailing { controls } else { orbSpace }
-      main
-      if isOrbTrailing { orbSpace } else { controls }
-    }
-    .frame(height: layout == .expanded ? nil : IslandMetrics.transcriptHeight)
-    .frame(maxHeight: layout == .expanded ? .infinity : nil)
-  }
-
-  /// The orb itself is drawn over the content, so it can travel between layouts.
-  private var orbSpace: some View {
-    Color.clear.frame(width: IslandMetrics.orbDiameter, height: IslandMetrics.orbDiameter)
-  }
-
-  private var controls: some View {
-    IslandControls(inputs: inputs, actions: actions, isHovered: isIslandHovered)
+  /// The orb's row: its space in the middle (the orb itself is drawn over the card, so it can
+  /// stay put while the card comes and goes), Suggest and Say it on the leading side,
+  /// pause/play and Settings on the trailing side, all level with the orb's centre.
+  private var header: some View {
+    IslandControls(inputs: inputs, actions: actions, isHovered: isHovered)
+      .frame(height: IslandMetrics.controlSize)
+      .padding(edgeInset, IslandPlacement.orbInset - IslandMetrics.controlSize / 2)
+      .frame(height: IslandMetrics.headerHeight, alignment: edge)
   }
 
   /// The term chips, the say-it field and card. In reading order away from the orb's row:
@@ -506,7 +597,7 @@ struct IslandSurface: View {
   @ViewBuilder
   private var termChips: some View {
     if !inputs.terms.isEmpty {
-      TermChipRow(terms: inputs.terms, calloutBelow: isOrbAtBottom)
+      TermChipRow(terms: inputs.terms, calloutBelow: isUpward)
     }
   }
 
@@ -528,28 +619,21 @@ struct IslandSurface: View {
     }
   }
 
-  /// The middle column: the latest lines, the full history, or what needs the user.
+  /// The latest lines, the full history, or what needs the user.
   @ViewBuilder
   private var main: some View {
     let attention = IslandAttention(inputs: inputs)
-    switch layout {
-    case .expanded:
-      // The status line sits beside the orb: first, or last when the orb is at the bottom.
-      VStack(alignment: .leading, spacing: 8) {
-        if !isOrbAtBottom { statusLine }
-        if let attention {
-          IslandAttentionView(attention: attention, isBusy: inputs.isBusy, actions: actions)
-        } else {
-          ExpandedTranscript(state: inputs.state, placeholder: placeholder)
-        }
-        if isOrbAtBottom { statusLine }
-      }
-    default:
-      if let attention {
-        IslandAttentionView(attention: attention, isBusy: inputs.isBusy, actions: actions)
-      } else {
-        LiveTranscript(state: inputs.state, placeholder: placeholder)
-      }
+    if let attention {
+      IslandAttentionView(attention: attention, isBusy: inputs.isBusy, actions: actions)
+        .frame(height: layout == .expanded ? nil : IslandMetrics.transcriptHeight)
+        .frame(maxHeight: layout == .expanded ? .infinity : nil)
+    } else if layout == .expanded {
+      ExpandedTranscript(
+        state: inputs.state, language: inputs.userLanguage, placeholder: placeholder
+      )
+      .frame(maxHeight: .infinity)
+    } else {
+      LiveTranscript(state: inputs.state, language: inputs.userLanguage, placeholder: placeholder)
     }
   }
 
@@ -558,7 +642,7 @@ struct IslandSurface: View {
       .font(.system(size: 12))
       .foregroundStyle(.tertiary)
       .lineLimit(1)
-      .frame(height: IslandMetrics.orbDiameter, alignment: .leading)
+      .frame(height: IslandMetrics.statusLineHeight)
   }
 
   /// What the empty transcript says: what the session is doing.
@@ -572,77 +656,157 @@ struct IslandSurface: View {
   }
 }
 
-// MARK: Orb
+// MARK: Bubble reveal
 
-/// Floating mode: the orb is the island's handle. A press that moves less than `threshold`
-/// is a tap (the island's own tap); past it, the press drags the window and no tap follows.
-/// In notch mode (`drag` nil) the gesture is off and the island's tap covers the orb.
-private struct OrbHandle: ViewModifier {
-  static let threshold: CGFloat = 4
+extension EnvironmentValues {
+  /// How far the card has grown out of its bubble: 0 the bubble, 1 the whole card.
+  @Entry fileprivate var islandReveal: CGFloat = 1
+}
 
+/// The card's shape while it grows out of the bubble (or shrinks back into it): a circle at the
+/// orb that grows, edge by edge, into the card's rounded rectangle.
+private struct BubbleShape: Shape {
+  /// The bubble's width: the gathered drop and a little of its glow.
+  static let diameter: CGFloat = 34
+
+  var progress: CGFloat
+  /// The orb's centre, in the card's space.
+  let anchor: CGPoint
+  let topRadius: CGFloat
+  let bottomRadius: CGFloat
+
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func path(in rect: CGRect) -> Path {
+    let amount = min(max(progress, 0), 1.08)
+    let half = Self.diameter / 2
+    func mix(_ from: CGFloat, _ to: CGFloat) -> CGFloat { from + (to - from) * amount }
+    let minX = mix(anchor.x - half, rect.minX)
+    let maxX = mix(anchor.x + half, rect.maxX)
+    let minY = mix(anchor.y - half, rect.minY)
+    let maxY = mix(anchor.y + half, rect.maxY)
+    let box = CGRect(x: minX, y: minY, width: max(maxX - minX, 0), height: max(maxY - minY, 0))
+    let limit = min(box.width, box.height) / 2
+    let top = min(mix(half, topRadius), limit)
+    let bottom = min(mix(half, bottomRadius), limit)
+    return UnevenRoundedRectangle(
+      topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom,
+      topTrailingRadius: top, style: .continuous
+    ).path(in: box)
+  }
+}
+
+/// The transition: the card, glass and all, seen through the growing bubble.
+private struct BubbleReveal: ViewModifier, @preconcurrency Animatable {
+  var progress: CGFloat
+  let anchor: CGPoint
+  let topRadius: CGFloat
+  let bottomRadius: CGFloat
+
+  var animatableData: CGFloat {
+    get { progress }
+    set { progress = newValue }
+  }
+
+  func body(content: Content) -> some View {
+    content
+      .mask(
+        BubbleShape(
+          progress: progress, anchor: anchor, topRadius: topRadius, bottomRadius: bottomRadius)
+      )
+      .environment(\.islandReveal, progress)
+  }
+}
+
+/// What is written on the card shows once the bubble has grown, and goes before it shrinks.
+private struct RevealFade: ViewModifier {
+  @Environment(\.islandReveal) private var reveal
+
+  func body(content: Content) -> some View {
+    let x = min(max((reveal - 0.35) / 0.4, 0), 1)
+    content.opacity(x * x * (3 - 2 * x))
+  }
+}
+
+// MARK: Handle
+
+/// The orb and the card are the island's handles: a press that stays within `threshold` is a
+/// click; past it, the press drags the island and no click follows. Buttons and fields on the
+/// card keep their own clicks.
+private struct IslandHandle<Area: Shape>: ViewModifier {
+  private static var threshold: CGFloat { 4 }
+
+  let area: Area
+  let actions: IslandActions
+  /// What a click (a press that never became a drag) does.
   let tap: @MainActor () -> Void
-  let drag: (@MainActor (IslandDragPhase) -> Void)?
   @State private var isDragging = false
 
   func body(content: Content) -> some View {
     content
-      .contentShape(Circle())
+      .contentShape(area)
       .gesture(
         DragGesture(minimumDistance: 0)
           .onChanged { value in
-            guard let drag else { return }
             if !isDragging {
               // Measured in the window, which hasn't moved yet; once dragging, the window
               // follows the pointer in screen coordinates instead.
               let distance = hypot(value.translation.width, value.translation.height)
               guard distance >= Self.threshold else { return }
               isDragging = true
-              drag(.began)
+              actions.drag(.began)
             }
-            drag(.moved)
+            actions.drag(.moved)
           }
           .onEnded { _ in
             if isDragging {
               isDragging = false
-              drag?(.ended)
+              actions.drag(.ended)
             } else {
               tap()
             }
-          },
-        including: drag == nil ? .subviews : .all)
+          })
   }
 }
 
-/// The orb, with the session's levels read here and nowhere else, so the ~20 level updates a
-/// second redraw only this leaf and not the whole island.
+/// The orb, with the session's levels and bands read here and nowhere else, so the ~20 level
+/// updates a second redraw only this leaf and not the whole island.
 private struct IslandOrb: View {
   let state: SessionState
   let status: SessionStatus
   let isDictating: Bool
   let diameter: CGFloat
+  /// At rest the orb has nothing behind it and takes its own clicks; in the card, the card does.
+  let takesClicks: Bool
+  /// The drops are held merged into one bubble.
+  let gathered: Bool
 
   var body: some View {
     let phase = OrbPhase.resolve(
       status: status, isDictating: isDictating, isSayItWorking: state.sayIt?.isWorking == true,
       isSuggesting: state.isSuggesting, remoteLevel: state.remoteLevel,
       micLevel: state.micLevel)
-    // The orb listens to the lane that is speaking.
-    let level = phase == .listeningMe ? state.micLevel : state.remoteLevel
-    OrbView(phase: phase, level: level, diameter: diameter)
+    OrbView(
+      phase: phase, remote: LaneLevels(level: state.remoteLevel, bands: state.remoteBands),
+      mic: LaneLevels(level: state.micLevel, bands: state.micBands), diameter: diameter,
+      takesClicks: takesClicks, gathered: gathered)
   }
 }
 
 // MARK: Controls
 
-/// Suggest, Say it, pause/play and Settings, down the island's trailing edge. Dimmed until
-/// the pointer is over the island.
+/// Suggest and Say it on one side of the orb, pause/play and Settings on the other. Dimmed
+/// until the pointer is over the island.
 private struct IslandControls: View {
   let inputs: IslandInputs
   let actions: IslandActions
   let isHovered: Bool
 
   var body: some View {
-    VStack(spacing: IslandMetrics.controlGap) {
+    HStack(spacing: IslandMetrics.controlGap) {
       IslandIconButton(
         help: inputs.suggestHelp, isDisabled: !inputs.canSuggest,
         isWorking: inputs.state.isSuggesting, action: actions.suggest
@@ -659,6 +823,7 @@ private struct IslandControls: View {
       ) {
         Image(systemName: "translate")
       }
+      Spacer(minLength: 0)
       IslandIconButton(
         help: inputs.isRunning ? "Stop listening" : "Start listening",
         isDisabled: !inputs.isRunning && inputs.isBusy, action: actions.togglePlayback
@@ -669,7 +834,7 @@ private struct IslandControls: View {
         Image(systemName: "gearshape")
       }
     }
-    .opacity(isHovered ? 1 : 0.6)
+    .opacity(isHovered ? 1 : 0.85)
     .animation(.easeOut(duration: 0.2), value: isHovered)
   }
 }
@@ -688,10 +853,10 @@ private struct IslandIconButton<Label: View>: View {
     Button(action: action) {
       label
         .font(.system(size: 13, weight: .semibold))
-        .foregroundStyle(isActive || isHovered ? .primary : .secondary)
+        .foregroundStyle(.primary)
         .frame(width: IslandMetrics.controlSize, height: IslandMetrics.controlSize)
         .background(
-          Circle().fill(.primary.opacity(isActive ? 0.16 : isHovered ? 0.1 : 0))
+          Circle().fill(.primary.opacity(isActive ? 0.24 : isHovered ? 0.2 : 0.12))
         )
         .contentShape(Circle())
     }
@@ -819,49 +984,46 @@ enum IslandPreviewFixtures {
     [
       remote(
         "So, did you get a chance to look at the contract we sent over last week?",
-        "Entonces, ¿tuviste oportunidad de revisar el contrato que te enviamos la semana pasada?"
+        "Entonces, ¿pudiste revisar el contrato que te enviamos la semana pasada?"
       ),
-      mine("Sí, lo revisé ayer. Tengo un par de preguntas sobre el plazo de entrega."),
+      mine("Yes, I went through it yesterday. I have a question about delivery."),
       remote(
         "Sure, go ahead. The delivery window is the part most people ask about.",
-        "Claro, adelante. El plazo de entrega es lo que más suele preguntar la gente."),
+        "Claro, adelante. El plazo de entrega es lo que más preguntan."),
+      mine("What if we split it into two shipments?"),
       remote(
         "We can do thirty days, but ninety days gives you net terms.",
-        "Podemos hacerlo en treinta días, pero con noventa tendrías condiciones netas."),
-      mine("¿Y si lo dividimos en dos entregas?"),
+        "Podemos en treinta días, pero con noventa tendrías pago a plazos."),
       remote(
-        "That could work. Let me check with the warehouse team about a split shipment.",
-        isTranslating
-          ? nil
-          : "Podría funcionar. Déjame consultar con el equipo de almacén un envío dividido."),
+        "That could work. Let me check with the warehouse team.",
+        isTranslating ? nil : "Podría funcionar. Déjame consultarlo con almacén."),
     ]
   }
 
-  static let pending =
-    "and I think they usually need about two days to confirm anything like that, so"
+  static let pending = "and I think they usually need about two days to confirm"
 
   static let suggestions = [
     ReplySuggestion(
-      text: "Sí, dos entregas nos vendrían mejor.",
-      translation: "Yes, two deliveries would suit us better."),
+      text: "Two shipments would work better for us.",
+      translation: "Dos envíos nos vendrían mejor."),
     ReplySuggestion(
-      text: "¿Cuánto cuesta el envío dividido?",
-      translation: "How much does the split shipment cost?"),
-    ReplySuggestion(
-      text: "Perfecto, avísame cuando lo confirmes.",
-      translation: "Perfect, let me know when you confirm."),
+      text: "How much does the split shipment cost?",
+      translation: "¿Cuánto cuesta el envío dividido?"),
   ]
 
   static let terms = [
-    TermNote(term: "net terms", explanation: "Payment due some days after delivery, not upfront."),
-    TermNote(term: "split shipment", explanation: "One order sent in several deliveries."),
+    TermNote(term: "net terms", explanation: "Pago unos días después de la entrega."),
+    TermNote(term: "split shipment", explanation: "Un pedido enviado en varias entregas."),
   ]
 
   /// The island's inputs for a fixture, as for a user whose language is Spanish.
   static func inputs(
     _ layout: IslandLayout, _ state: SessionState, status: SessionStatus = .listening
   ) -> IslandInputs {
-    IslandInputs(layout: layout, state: state, status: status, myLanguage: "Spanish")
+    var inputs = IslandInputs(layout: layout, state: state, status: status, myLanguage: "Spanish")
+    inputs.userLanguage = Locale.Language(identifier: "es")
+    inputs.statusLine = "Listening · Chrome · EN → ES · On-device"
+    return inputs
   }
 
   static func state(
@@ -881,7 +1043,8 @@ enum IslandPreviewFixtures {
 /// The island over a dark, colourful stand-in for the call behind it.
 private struct IslandPreview: View {
   let inputs: IslandInputs
-  var height: CGFloat = 480
+  var pose = IslandPose()
+  var height: CGFloat = 520
 
   var body: some View {
     ZStack(alignment: .top) {
@@ -889,43 +1052,48 @@ private struct IslandPreview: View {
         colors: [.indigo.opacity(0.7), .black, .teal.opacity(0.5)], startPoint: .topLeading,
         endPoint: .bottomTrailing)
       IslandSurface(inputs: inputs, actions: .none)
-        .padding(.top, 16)
+        .environment(\.islandPose, pose)
     }
     .frame(width: 640, height: height)
   }
 }
 
-#Preview("Collapsed") {
+#Preview("Resting") {
   IslandPreview(
     inputs: IslandPreviewFixtures.inputs(.collapsed, IslandPreviewFixtures.state()), height: 120)
 }
 
-#Preview("Live, 4 lines and the grey line") {
+#Preview("Speaking at the notch") {
   IslandPreview(
     inputs: IslandPreviewFixtures.inputs(.live, IslandPreviewFixtures.state(lineCount: 4)),
-    height: 220)
+    height: 260)
+}
+
+#Preview("Speaking, moved") {
+  IslandPreview(
+    inputs: IslandPreviewFixtures.inputs(.live, IslandPreviewFixtures.state(lineCount: 4)),
+    pose: IslandPose(isDocked: false), height: 260)
 }
 
 #Preview("Expanded") {
-  IslandPreview(
-    inputs: IslandPreviewFixtures.inputs(.expanded, IslandPreviewFixtures.state()), height: 480)
+  IslandPreview(inputs: IslandPreviewFixtures.inputs(.expanded, IslandPreviewFixtures.state()))
 }
 
 #Preview("Suggestions") {
   var inputs = IslandPreviewFixtures.inputs(.live, IslandPreviewFixtures.state(lineCount: 4))
   inputs.suggestions = IslandPreviewFixtures.suggestions
   inputs.terms = IslandPreviewFixtures.terms
-  return IslandPreview(inputs: inputs, height: 560)
+  return IslandPreview(inputs: inputs, height: 520)
 }
 
-#Preview("Typing") {
+#Preview("Typing, grown upward") {
   let state = IslandPreviewFixtures.state(lineCount: 4)
   state.sayIt = SayItCard(
     source: "¿Cuánto tarda el envío?", translation: "How long does the shipping take?",
     isWorking: false)
   var inputs = IslandPreviewFixtures.inputs(.typing, state)
   inputs.showsSayItCard = true
-  return IslandPreview(inputs: inputs, height: 480)
+  return IslandPreview(inputs: inputs, pose: IslandPose(isDocked: false, growsUpward: true))
 }
 
 #Preview("Attention") {
@@ -933,6 +1101,6 @@ private struct IslandPreview: View {
     inputs: IslandPreviewFixtures.inputs(
       .live, IslandPreviewFixtures.state(lineCount: 0, hasPending: false),
       status: .error("The speech service refused the connection.")),
-    height: 220)
+    height: 260)
 }
 #endif

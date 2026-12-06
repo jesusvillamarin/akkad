@@ -54,6 +54,31 @@ struct OrbPhaseTests {
     #expect(resolve(.waitingForCallApp, isSuggesting: true) == .working)
   }
 
+  @Test func voiceLevelIsTheSpeakersWhileListening() {
+    func voice(
+      _ status: SessionStatus = .listening, isDictating: Bool = false, remote: Float, mic: Float
+    ) -> Float? {
+      OrbPhase.voiceLevel(
+        status: status, isDictating: isDictating, remoteLevel: remote, micLevel: mic)
+    }
+    #expect(voice(remote: 0.6, mic: 0.05) == 0.6)
+    #expect(voice(remote: 0.1, mic: 0.4) == 0.4)
+    #expect(voice(.waitingForCallApp, remote: 0, mic: 0.5) == 0.5)
+    // Dictating: only the user's voice counts, however quiet.
+    #expect(voice(isDictating: true, remote: 0.9, mic: 0.02) == 0.02)
+  }
+
+  @Test func nobodyIsHeardWhileNotListening() {
+    let statuses: [SessionStatus] = [
+      .idle, .starting, .reconnecting, .permissionNeeded, .error("boom"),
+    ]
+    for status in statuses {
+      #expect(
+        OrbPhase.voiceLevel(status: status, isDictating: false, remoteLevel: 1, micLevel: 1)
+          == nil)
+    }
+  }
+
   @Test func quietRunningIsListeningThem() {
     #expect(resolve(.listening) == .listeningThem)
     #expect(resolve(.waitingForCallApp) == .listeningThem)

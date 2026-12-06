@@ -37,132 +37,130 @@ public struct IslandScreen: Equatable, Sendable {
     let notchMaxX = frame.maxX - rightOfNotch
     return (notchMinX + notchMaxX) / 2
   }
-}
 
-/// Which way the floating island opens from its orb: toward the side with more room, on each
-/// axis. The orb stays at the matching corner of the island.
-public struct IslandOpening: Equatable, Sendable {
-  /// The island extends to the left of the orb (the orb is at its trailing edge).
-  public var towardLeft: Bool
-  /// The island extends above the orb (the orb is at its bottom edge).
-  public var upward: Bool
-
-  public init(towardLeft: Bool, upward: Bool) {
-    self.towardLeft = towardLeft
-    self.upward = upward
+  /// Where the island may be: the visible frame, and never the room of the menu bar or the
+  /// notch, even while the menu bar is hidden.
+  public var usableFrame: CGRect {
+    let reserved = notchHeight > 0 ? notchHeight : menuBarHeight
+    let top = min(visibleFrame.maxY, frame.maxY - reserved)
+    return CGRect(
+      x: visibleFrame.minX, y: visibleFrame.minY, width: visibleFrame.width,
+      height: top - visibleFrame.minY)
   }
-
-  /// Right and down: the orb at the island's top-left corner.
-  public static let rightDown = IslandOpening(towardLeft: false, upward: false)
 }
 
-/// Where the island's window goes, for both display modes (design "Display modes"). Pure
-/// geometry on `CGRect`s; the app feeds it `NSScreen` values and the island's size.
+/// Where the island's window goes (design "The island"). Pure geometry; the app feeds it
+/// `NSScreen` values and the island's size.
+///
+/// Everything hangs from one point, the orb's centre. Resting, the island is a square of twice
+/// `orbInset` around it. Open, the card is that wide and tall as it needs, with the orb centred
+/// `orbInset` below its top edge (it grows downward) or above its bottom edge (it grows
+/// upward, from a low orb). So the orb stays still while the card grows out of it.
 public enum IslandPlacement {
-  /// Between the menu bar and the island on a display without a notch.
+  /// From the orb's centre to the island edge it grows away from, and half the side of the
+  /// resting island.
+  public static let orbInset: CGFloat = 60
+  /// The orb's size, at rest and at the top of the card.
+  public static let orbDiameter: CGFloat = 84
+  /// The side of the square the orb's light is drawn on, over the orb's size: the glow has
+  /// room, and a resting orb that takes clicks takes them over the circle that fits it.
+  public static let orbLightScale: CGFloat = 1.4
+  /// Between the menu bar and the docked island on a display without a notch.
   public static let menuBarGap: CGFloat = 8
-  /// Between the screen edges and the floating orb's first position.
-  public static let orbMargin: CGFloat = 16
+  /// How far from the notch spot a dropped orb still snaps back to it: sideways either way,
+  /// and downward. Anywhere above it (the menu bar, the notch) snaps too.
+  public static let snapReach = CGSize(width: 110, height: 70)
 
-  // MARK: Notch
+  // MARK: Screens
 
-  /// Notch mode: top centre. On a notched display the island's top edge is flush under the
-  /// menu bar (or the notch, whichever reaches lower), centred on the notch; without a notch
-  /// it is `menuBarGap` below the menu bar. The top edge is the same for every size, so the
-  /// island grows downward only, and it never moves up into the menu bar: an island taller
-  /// than the display is cut off at the bottom instead. Sideways it is kept on the display.
-  public static func notchFrame(size: CGSize, on screen: IslandScreen) -> CGRect {
-    let top: CGFloat
-    if screen.notchHeight > 0 {
-      // The menu bar can be taller than the notch; a hidden one leaves the notch's edge.
-      top = min(screen.frame.maxY - screen.notchHeight, screen.visibleFrame.maxY)
-    } else {
-      let menuBarBottom = min(
-        screen.visibleFrame.maxY, screen.frame.maxY - screen.menuBarHeight)
-      top = menuBarBottom - menuBarGap
+  /// The display for a point: the one under it, else the nearest. With the pointer this is the
+  /// screen the user is working on, where the island starts. Nil without displays.
+  public static func screenIndex(for point: CGPoint, in screens: [IslandScreen]) -> Int? {
+    screens.indices.min {
+      distance(from: point, to: screens[$0].frame)
+        < distance(
+          from: point, to: screens[$1].frame)
     }
-    var rect = CGRect(
-      x: screen.notchMidX - size.width / 2, y: top - size.height, width: size.width,
-      height: size.height)
-    rect.origin.x = clampedOrigin(
-      rect.minX, length: size.width, in: screen.frame.minX...screen.frame.maxX)
-    return rect
   }
 
-  /// Which display notch mode uses: the one with a notch (the built-in display, next to the
-  /// camera), else the one under the pointer, else the first. Nil without displays.
-  public static func notchScreenIndex(of screens: [IslandScreen], pointer: CGPoint) -> Int? {
-    if let notched = screens.firstIndex(where: { $0.notchHeight > 0 }) { return notched }
-    if let underPointer = screens.firstIndex(where: { $0.frame.contains(pointer) }) {
-      return underPointer
-    }
-    return screens.isEmpty ? nil : 0
+  // MARK: The notch
+
+  /// The orb's centre with the island docked at the notch: top centre of the display, the
+  /// island's top edge flush under the menu bar (or the notch, whichever reaches lower), or
+  /// `menuBarGap` below it on a display without a notch. Centred on the notch.
+  public static func dockedOrb(on screen: IslandScreen) -> CGPoint {
+    let gap = screen.notchHeight > 0 ? 0 : menuBarGap
+    return CGPoint(x: screen.notchMidX, y: screen.usableFrame.maxY - gap - orbInset)
   }
 
-  // MARK: Floating
-
-  /// The floating orb's first position: the top-left corner of the visible area, so the
-  /// island opens right and down and the orb (drawn at the island's top-left) stays put.
-  public static func defaultOrb(size: CGSize, in visibleFrame: CGRect) -> CGRect {
-    CGRect(
-      x: visibleFrame.minX + orbMargin,
-      y: visibleFrame.maxY - size.height - orbMargin, width: size.width, height: size.height)
+  /// Whether an orb dropped at `orb` goes back to this display's notch.
+  public static func snapsToNotch(_ orb: CGPoint, on screen: IslandScreen) -> Bool {
+    let dock = dockedOrb(on: screen)
+    return abs(orb.x - dock.x) <= snapReach.width && orb.y >= dock.y - snapReach.height
   }
 
-  /// The side with more room from `orb`, on each axis (ties open right and down).
-  public static func opening(forOrb orb: CGRect, in visibleFrame: CGRect) -> IslandOpening {
-    let roomLeft = orb.minX - visibleFrame.minX
-    let roomRight = visibleFrame.maxX - orb.maxX
-    let roomBelow = orb.minY - visibleFrame.minY
-    let roomAbove = visibleFrame.maxY - orb.maxY
-    return IslandOpening(towardLeft: roomLeft > roomRight, upward: roomAbove > roomBelow)
+  // MARK: A moved orb
+
+  /// `orb` moved so the resting island is on the display and clear of the menu bar.
+  public static func clampOrb(_ orb: CGPoint, to screen: IslandScreen) -> CGPoint {
+    let usable = screen.usableFrame
+    return CGPoint(
+      x: clamped(orb.x - orbInset, length: 2 * orbInset, in: usable.minX, usable.maxX)
+        + orbInset,
+      y: clamped(orb.y - orbInset, length: 2 * orbInset, in: usable.minY, usable.maxY)
+        + orbInset)
   }
 
-  /// Floating mode: the island of `size` opened from `orb` the way `opening` says, with the orb
-  /// at the matching corner, then clamped to `visibleFrame` (never off-screen). At the orb's
-  /// own size this is the orb, clamped.
-  public static func floatingFrame(
-    size: CGSize, orb: CGRect, opening: IslandOpening, in visibleFrame: CGRect
+  /// Whether the card grows upward from this orb: only when the `tallest` island doesn't fit
+  /// below it and there is more room above.
+  public static func growsUpward(orb: CGPoint, tallest: CGFloat, on screen: IslandScreen)
+    -> Bool
+  {
+    let usable = screen.usableFrame
+    let below = orb.y + orbInset - usable.minY
+    let above = usable.maxY - (orb.y - orbInset)
+    return below < tallest && above > below
+  }
+
+  /// How far sideways a card of `width` sits from centred on the orb so it stays on the
+  /// display: 0 when centred fits. A card wider than the display keeps its leading edge.
+  public static func cardShift(orb: CGPoint, width: CGFloat, on screen: IslandScreen) -> CGFloat {
+    let usable = screen.usableFrame
+    let centred = orb.x - width / 2
+    return clamped(centred, length: width, in: usable.minX, usable.maxX) - centred
+  }
+
+  // MARK: The window
+
+  /// The window holding an island of `size` whose card sits `shift` sideways from the orb. It
+  /// is pinned to the orb: centred on it horizontally (wide enough on both sides for a shifted
+  /// card) and with its top (growing down) or bottom (growing up) edge `orbInset` from the
+  /// orb's centre. Resizing it therefore never moves the orb. An island taller than the room
+  /// is cut off at the far end rather than moved.
+  public static func windowFrame(
+    size: CGSize, orb: CGPoint, growsUpward: Bool, shift: CGFloat
   ) -> CGRect {
-    clamp(frame(size: size, orb: orb, opening: opening), to: visibleFrame)
+    let width = size.width + 2 * abs(shift)
+    return CGRect(
+      x: orb.x - width / 2,
+      y: growsUpward ? orb.y - orbInset : orb.y + orbInset - size.height,
+      width: width, height: size.height)
   }
 
-  /// The island of `size` opened from `orb`, not clamped (while the user drags it).
-  public static func frame(size: CGSize, orb: CGRect, opening: IslandOpening) -> CGRect {
-    CGRect(
-      x: opening.towardLeft ? orb.maxX - size.width : orb.minX,
-      y: opening.upward ? orb.minY : orb.maxY - size.height,
-      width: size.width, height: size.height)
-  }
+  // MARK: Helpers
 
-  /// The orb's rect in an island `frame` opened the way `opening` says: its anchor corner.
-  /// Used when the user drops a dragged island, so the orb follows where it was dropped.
-  public static func orb(size: CGSize, in frame: CGRect, opening: IslandOpening) -> CGRect {
-    CGRect(
-      x: opening.towardLeft ? frame.maxX - size.width : frame.minX,
-      y: opening.upward ? frame.minY : frame.maxY - size.height,
-      width: size.width, height: size.height)
-  }
-
-  /// `rect` moved (not resized) to lie inside `bounds`. When it is larger than `bounds` it
-  /// keeps its leading and top edges inside.
-  public static func clamp(_ rect: CGRect, to bounds: CGRect) -> CGRect {
-    var result = rect
-    result.origin.x = clampedOrigin(rect.minX, length: rect.width, in: bounds.minX...bounds.maxX)
-    if rect.height > bounds.height {
-      result.origin.y = bounds.maxY - rect.height
-    } else {
-      result.origin.y = min(max(rect.minY, bounds.minY), bounds.maxY - rect.height)
-    }
-    return result
-  }
-
-  /// An origin on one axis that keeps a span of `length` inside `range`, or at its start when
-  /// the span is longer than the range.
-  private static func clampedOrigin(
-    _ origin: CGFloat, length: CGFloat, in range: ClosedRange<CGFloat>
+  /// The origin on one axis that keeps a span of `length` between `low` and `high`, or at
+  /// `low` when the span is longer than that.
+  private static func clamped(
+    _ origin: CGFloat, length: CGFloat, in low: CGFloat, _ high: CGFloat
   ) -> CGFloat {
-    guard length <= range.upperBound - range.lowerBound else { return range.lowerBound }
-    return min(max(origin, range.lowerBound), range.upperBound - length)
+    guard length <= high - low else { return low }
+    return min(max(origin, low), high - length)
+  }
+
+  private static func distance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+    let dx = max(rect.minX - point.x, 0, point.x - rect.maxX)
+    let dy = max(rect.minY - point.y, 0, point.y - rect.maxY)
+    return hypot(dx, dy)
   }
 }

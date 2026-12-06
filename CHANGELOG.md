@@ -15,16 +15,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Menu bar app for macOS 26: pick the languages (English, Spanish, Portuguese), the call app
   and the engine, then Start. Google Chrome (Google Meet) is the verified call app; the others
   are marked "untested".
-- The island: Akkad shows as a small glass orb that reacts to the audio (cool hues for the
-  other person, warm for you, a running highlight while it works, amber when something needs
-  you). When someone speaks it opens into a capsule that shows the last few lines, your language
-  large and theirs small, and shrinks back to the orb after a quiet spell. Click it to read the
-  whole conversation. It doesn't take focus from the call (except while you type a "Say it for
-  me" sentence) and respects Reduce Motion and Reduce Transparency.
-- Settings, Display: **Notch** (default) puts the island at the top centre of the screen, around
-  the MacBook notch, or just under the menu bar on a screen without one; **Floating** is an orb
-  you drag anywhere, which remembers its place and opens toward the side with room. The change
-  applies right away.
+- The island: at rest Akkad is only an orb of light, with nothing behind it: a wide ring of
+  glowing drops that drift slowly, gather into one bright drop and burst out again while it works, and
+  turn amber when something needs you. When someone speaks, a card grows out of the orb: the orb
+  at its top opens into a glowing wave following the voice (a cool spectrum for the other
+  person, a warm one for you), and under it the last few lines roll like subtitles, "Them:" and
+  the translation large over the original, small and grey. After a quiet spell the card shrinks
+  back into the orb. Click the card to read the whole conversation; click the orb to open the card, or to put it away again. The card opens as the drops merge into
+  one bubble that spreads, from the inside out, into the card, and closes the same way back. It doesn't take focus from the call
+  (except while you type a "Say it for me" sentence) and respects Reduce Motion and Reduce
+  Transparency.
+- The island starts at the notch: the top centre of the screen you are on, under the menu bar,
+  as black glass. Drag it from the orb or the card to put it anywhere (regular Liquid Glass
+  there); it remembers the place and opens toward the side with room. Drop it near the top
+  centre to send it back. The orb is there as soon as Akkad opens, and its drops keep drifting
+  with no session.
 - Live translation of the other person, sentence by sentence, in the island. The menu and the
   expanded island show the session state, the language pair and the translator in use
   ("On-device" or "Claude").
@@ -57,7 +62,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Privacy policy: the latency log is memory-only; Copy is the only way text leaves the island;
   where translation runs depends on the installed language packs, not the engine; added the
-  stored preferences (now including the floating orb's position), the unified-log diagnostics,
+  stored preferences (now including where you left the island), the unified-log diagnostics,
   the Anthropic connection set up ahead of the first request and Apple's model downloads. It
   says that suggestions are requested only when you press Suggest, with the last 5 minutes of
   the conversation and a rolling summary; that, with an Anthropic key, lines older than 3

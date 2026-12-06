@@ -5,7 +5,14 @@ import SwiftUI
 /// (including the non-activating island) without the SwiftUI scene environment.
 @main
 struct AkkadApp: App {
-  @State private var model = AppModel()
+  @State private var model: AppModel
+
+  init() {
+    let model = AppModel()
+    _model = State(initialValue: model)
+    // The orb is on screen from the start, before the menu is ever opened.
+    Task { @MainActor in model.showIsland() }
+  }
 
   var body: some Scene {
     MenuBarExtra {
@@ -32,13 +39,6 @@ private struct MenuContent: View {
       Divider()
       HStack {
         Button("Settings…") { model.showSettings() }
-        Button(model.isIslandVisible ? "Hide Island" : "Show Island") {
-          if model.isIslandVisible {
-            model.hideIsland()
-          } else {
-            model.showIsland()
-          }
-        }
         Spacer()
         Button("Quit Akkad") { Task { await model.quit() } }
       }

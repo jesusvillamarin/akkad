@@ -304,7 +304,7 @@ public final class Session {
     laneTasks.append(
       Task.detached {
         await Lane.pumpRemote(
-          padded, into: sttContinuation, now: now, onLevel: { remoteLevelSink.yield($0) },
+          padded, into: sttContinuation, now: now, onLevels: { remoteLevelSink.yield($0) },
           onPause: { pauseSink.yield(($0, $1)) })
         pauseSink.finish()
         remoteLevelSink.finish()
@@ -383,6 +383,7 @@ public final class Session {
     }
     stopMicLane()
     state.remoteLevel = 0
+    state.remoteBands = .zero
     captureStatusTask?.cancel()
     captureStatusTask = nil
     model = StatusModel(failure: failure)
@@ -886,7 +887,7 @@ public final class Session {
         var levels = LevelPublisher()
         for await chunk in padded {
           sink.yield(chunk)
-          if let level = levels.feed(chunk, now: now()) { micLevelSink.yield(level) }
+          if let value = levels.feed(chunk, now: now()) { micLevelSink.yield(value) }
         }
         micLevelSink.finish()
         sink.replace(with: nil)?.finish()
@@ -901,6 +902,7 @@ public final class Session {
     isMicRunning = false
     state.isMicAvailable = false
     state.micLevel = 0
+    state.micBands = .zero
     micRun?.task.cancel()
     micRun = nil
     cancelTranscriptRetry()
@@ -910,33 +912,36 @@ public final class Session {
   enum LevelLane { case remote, mic }
 
   /// A hand-off for a lane's levels that never blocks the writer (an audio pump): only the
-  /// newest unread level is kept.
+  /// newest unread levels are kept.
   private static func levelStream() -> (
-    AsyncStream<Float>, AsyncStream<Float>.Continuation
+    AsyncStream<LaneLevels>, AsyncStream<LaneLevels>.Continuation
   ) {
-    AsyncStream.makeStream(of: Float.self, bufferingPolicy: .bufferingNewest(1))
+    AsyncStream.makeStream(of: LaneLevels.self, bufferingPolicy: .bufferingNewest(1))
   }
 
   /// Moves a lane's levels from its audio pump to the state on the main actor, so a busy UI
   /// can delay the orb but never the audio. Ends when the pump finishes the stream.
-  private func drainLevels(_ levels: AsyncStream<Float>, lane: LevelLane, run: Int) -> Task<
-    Void, Never
-  > {
+  private func drainLevels(_ levels: AsyncStream<LaneLevels>, lane: LevelLane, run: Int)
+    -> Task<Void, Never>
+  {
     Task { [weak self] in
-      for await level in levels { self?.publishLevel(level, lane: lane, run: run) }
+      for await value in levels { self?.publishLevels(value, lane: lane, run: run) }
     }
   }
 
-  /// Publishes a lane's level for the orb, unless its run is over (`stop` bumps `generation`
-  /// first, so a level that was in flight can't land after the reset to 0) or, for the mic,
-  /// the lane is off (its capture ended and reset the level to 0).
-  func publishLevel(_ level: Float, lane: LevelLane, run: Int) {
+  /// Publishes a lane's level and bands for the orb, unless its run is over (`stop` bumps
+  /// `generation` first, so levels that were in flight can't land after the reset to 0) or,
+  /// for the mic, the lane is off (its capture ended and reset its levels to 0).
+  func publishLevels(_ levels: LaneLevels, lane: LevelLane, run: Int) {
     guard run == generation, model.phase == .running else { return }
     switch lane {
-    case .remote: state.remoteLevel = level
+    case .remote:
+      state.remoteLevel = levels.level
+      state.remoteBands = levels.bands
     case .mic:
       guard isMicRunning else { return }
-      state.micLevel = level
+      state.micLevel = levels.level
+      state.micBands = levels.bands
     }
   }
 
@@ -952,6 +957,7 @@ public final class Session {
     isMicRunning = false
     state.isMicAvailable = false
     state.micLevel = 0
+    state.micBands = .zero
   }
 
   /// Starts a new mic STT run and points the mic audio at it. The previous run's audio
@@ -1068,6 +1074,7 @@ public final class Session {
     isMicRunning = false
     state.isMicAvailable = false
     state.micLevel = 0
+    state.micBands = .zero
     micRun = nil
     micSink.replace(with: nil)?.finish()
     // Turn the microphone (and its indicator) off, unless a newer session run owns it.

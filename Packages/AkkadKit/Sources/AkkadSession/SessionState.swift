@@ -88,6 +88,10 @@ public final class SessionState {
   public var remoteLevel: Float = 0
   /// How loud the user is right now, 0…1 (smoothed; 0 without a mic lane or when stopped).
   public var micLevel: Float = 0
+  /// The other person's voice by band (smoothed; zero when the session is stopped).
+  public var remoteBands = AudioBands.zero
+  /// The user's voice by band (smoothed; zero without a mic lane or when stopped).
+  public var micBands = AudioBands.zero
 
   public init() {}
 

@@ -2,7 +2,7 @@ import AkkadAssist
 import AppKit
 import SwiftUI
 
-/// The reply suggestions as glass bubbles under the island, appearing one by one as they
+/// The reply suggestions as glass bubbles beyond the island's card, appearing one by one as they
 /// stream: the line to say in their language (15 pt) and its translation (12 pt, dimmer).
 /// Click copies; a copied one fades away. ✕ dismisses them all, and the next request clears
 /// them anyway. A notice ("Nothing to answer yet", "Check your Anthropic key") sits below.
@@ -118,7 +118,7 @@ private struct SuggestionBubble: View {
 
 // MARK: Term chips
 
-/// The jargon the last request explained, as small chips on the trailing side of the island.
+/// The jargon the last request explained, as small chips centred in the island's card.
 /// Hover (or a click) shows the explanation in a callout drawn inside the island's own
 /// window. Never a popover: that is a window of its own, which could take focus from the call.
 ///
@@ -140,15 +140,15 @@ struct TermChipRow: View {
 
   var body: some View {
     HStack(spacing: 6) {
-      Spacer(minLength: 0)
       ForEach(Array(terms.enumerated()), id: \.offset) { index, note in
         chip(note)
           .onHover { setHovered($0, index: index) }
           .onTapGesture { shown = shown == index ? nil : index }
       }
     }
+    .frame(maxWidth: .infinity)
     .frame(height: IslandMetrics.chipRowHeight)
-    .overlay(alignment: calloutBelow ? .topTrailing : .bottomTrailing) {
+    .overlay(alignment: calloutBelow ? .top : .bottom) {
       if let shown, terms.indices.contains(shown) {
         callout(terms[shown])
           // Beside the row, inside the island (over the transcript, which is taller).

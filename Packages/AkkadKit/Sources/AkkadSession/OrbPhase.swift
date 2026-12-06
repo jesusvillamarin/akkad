@@ -31,4 +31,20 @@ public enum OrbPhase: Equatable, Sendable {
     if isSayItWorking || isSuggesting { return .working }
     return .listeningThem
   }
+
+  /// The level of whoever is speaking, or nil while Akkad isn't listening (nobody can be
+  /// heard). What decides whether someone is talking, for the island's card: the same lane the
+  /// orb follows, but not interrupted by Akkad working on a suggestion or a phrase.
+  public static func voiceLevel(
+    status: SessionStatus, isDictating: Bool, remoteLevel: Float, micLevel: Float
+  ) -> Float? {
+    switch resolve(
+      status: status, isDictating: isDictating, isSayItWorking: false, isSuggesting: false,
+      remoteLevel: remoteLevel, micLevel: micLevel)
+    {
+    case .listeningMe: micLevel
+    case .listeningThem: remoteLevel
+    case .paused, .working, .attention: nil
+    }
+  }
 }

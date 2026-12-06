@@ -2,7 +2,7 @@
 
 Akkad is a native macOS app that translates a Google Meet call as it happens and suggests what
 you could say next. You hear the other person as usual; Akkad shows their words translated,
-sentence by sentence, in a small glass island at the top of your screen (or a floating orb),
+sentence by sentence, on a small orb at the top of your screen that opens into a glass card (drag it anywhere),
 explains hard terms, and, when you ask, offers a few natural replies. When you would rather say
 something in your own language, hold a key, speak, and Akkad shows the translated sentence to
 read aloud.
@@ -63,7 +63,7 @@ your own key. No audio and no transcripts are saved. The details are in
 
 ## Roadmap
 
-- **M1 - Founder build.** Chrome and Google Meet, cloud and on-device engines, the island (notch or floating),
+- **M1 - Founder build.** Chrome and Google Meet, cloud and on-device engines, the movable island,
   reply suggestions, "Say it for me", settings with API keys. Run from Xcode or a local build.
 - **M2 - Public v1.0.** Onboarding and permission-recovery screens, English/Spanish/Portuguese
   UI, verified presets for more call apps (at least Arc, Safari, Zoom), notarized DMG on GitHub

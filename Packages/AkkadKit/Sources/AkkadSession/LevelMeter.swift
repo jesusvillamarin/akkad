@@ -40,23 +40,24 @@ struct LevelMeter: Sendable {
   }
 }
 
-/// A `LevelMeter` that says when a level is worth publishing: when it differs from the last
-/// one published (the published level starts at 0, like the state), at most one per
-/// `interval`. Every chunk is metered, published or not, so silence publishes nothing.
+/// A `LevelMeter` and a `BandMeter` that say when a lane's levels are worth publishing: when
+/// they differ from the last ones published (which start at 0, like the state), at most once
+/// per `interval`. Every chunk is metered, published or not, so silence publishes nothing.
 struct LevelPublisher: Sendable {
   static let interval: Duration = .milliseconds(50)
 
   private var meter = LevelMeter()
+  private var bandMeter = BandMeter()
   private var lastPublished: ContinuousClock.Instant?
-  private var publishedLevel: Float = 0
+  private var published = LaneLevels.zero
 
-  /// The smoothed level when it is due to be published at `now`, else `nil`.
-  mutating func feed(_ chunk: AudioChunk, now: ContinuousClock.Instant) -> Float? {
-    let level = meter.feed(chunk)
-    guard level != publishedLevel else { return nil }
+  /// The smoothed levels when they are due to be published at `now`, else `nil`.
+  mutating func feed(_ chunk: AudioChunk, now: ContinuousClock.Instant) -> LaneLevels? {
+    let levels = LaneLevels(level: meter.feed(chunk), bands: bandMeter.feed(chunk))
+    guard levels != published else { return nil }
     if let lastPublished, now - lastPublished < Self.interval { return nil }
     lastPublished = now
-    publishedLevel = level
-    return level
+    published = levels
+    return levels
   }
 }

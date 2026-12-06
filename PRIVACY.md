@@ -72,8 +72,9 @@ before use: [ElevenLabs](https://elevenlabs.io/privacy-policy) and
   provider).
 - Akkad's preferences (`UserDefaults`, domain `dev.akkad.Akkad`): the language
   pair, call app, engine, Claude model name, the microphone-lane and
-  latency-log switches, the display mode (notch or floating), whether the
-  one-time "mute the call" tip was shown, and where you left the floating orb.
+  latency-log switches, whether the one-time "mute the call" tip was shown,
+  and where you left the island if you moved it. Settings saved by an older
+  build may still hold its display mode, which is ignored.
 - Language and speech models you download, managed by macOS.
 
 The debug latency log keeps timings in memory only and is never written to

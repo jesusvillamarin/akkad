@@ -68,11 +68,8 @@ final class AppModel {
   var settings: AppSettings {
     didSet {
       guard settings != oldValue else { return }
+      // Settings apply to the next session.
       saveSettings()
-      // The display mode applies live; everything else waits for the next session.
-      if settings.displayMode != oldValue.displayMode {
-        islandController?.apply(mode: settings.displayMode)
-      }
     }
   }
   /// What the island shows. A new one per session.
@@ -112,7 +109,14 @@ final class AppModel {
   private(set) var showsMuteTip = false
   /// Which shape the island is in (design "The island").
   private(set) var islandLayout: IslandLayout = .collapsed
-  /// The island's window is on screen (the menu's Show/Hide Island).
+  /// Someone is speaking on the running session (`SpeechGate`): the card is open.
+  private(set) var isVoiceActive = false
+  /// The orb's drops are merged into one bubble: the card is about to grow out of it, or has
+  /// just shrunk into it.
+  private(set) var isIslandGathering = false
+  /// The user is dragging the island.
+  private(set) var isDraggingIsland = false
+  /// The island's window is on screen (from launch on).
   private(set) var isIslandVisible = false
   /// The user closed the last request's bubbles and chips (✕, or the island collapsed).
   /// Reset by the next request, since a stream can rewrite `state.suggestions` after ✕.
@@ -151,8 +155,18 @@ final class AppModel {
   @ObservationIgnored private var startGeneration = 0
   @ObservationIgnored private let keychain: SecretStore
   @ObservationIgnored private let defaults: UserDefaults
+  /// Decides when someone is speaking, from the session's levels (see `watchVoice`).
+  @ObservationIgnored private var voiceGate = SpeechGate()
+  /// The gate's clock starts here.
+  @ObservationIgnored private let voiceEpoch = ContinuousClock.now
+  /// Ends the speech when its quiet spell is over, since silence publishes no more levels.
+  @ObservationIgnored private var voiceEndTask: Task<Void, Never>?
+  /// When `voiceEndTask` will end it, on the gate's clock.
+  @ObservationIgnored private var voiceEndsAt: Double?
   /// Collapses the island after a quiet spell (see `armIslandCollapse`).
   @ObservationIgnored private var islandCollapseTask: Task<Void, Never>?
+  /// The merge-and-bloom around opening or closing the card from the orb.
+  @ObservationIgnored private var islandChoreography: Task<Void, Never>?
   /// Clears the "Nothing to answer yet" notice.
   @ObservationIgnored private var noticeClearTask: Task<Void, Never>?
   /// The pointer is over the island or its bubbles: it stays as it is.
@@ -253,6 +267,8 @@ final class AppModel {
   /// itself with an error. Does nothing while a session runs, starts or stops.
   func start(_ mode: StartMode = .fresh) async {
     guard !isRunning, !isBusy, preflight() else { return }
+    // Read now, while the pointer is still where Start was pressed.
+    islandController?.followPointer()
     startGeneration &+= 1
     let generation = startGeneration
     isStarting = true
@@ -344,6 +360,9 @@ final class AppModel {
     state = sessionState
     summarizer = sessionSummarizer
     resetIslandResults()
+    voiceGate.reset()
+    applyVoice()
+    watchVoice(in: sessionState)
     sessionSettings = current
     sessionTranslation = backend
     session = newSession
@@ -645,11 +664,11 @@ final class AppModel {
     return CGSize(width: island.width, height: island.height + below)
   }
 
-  /// Something is happening that the user is part of, so the island stays open: an error to
-  /// read, the say-it field or dictation, a request in flight.
+  /// Something is happening that the user is part of, so the island stays open: someone
+  /// speaking, an error to read, the say-it field or dictation, a request in flight, a drag.
   var isIslandHeld: Bool {
-    needsAttention || state.isSuggesting || isTypingSayIt || isDictating
-      || state.sayIt?.isWorking == true
+    isVoiceActive || needsAttention || state.isSuggesting || isTypingSayIt || isDictating
+      || state.sayIt?.isWorking == true || isDraggingIsland
   }
 
   /// Suggest can be pressed: a session is listening (or waiting for the call app). It is off
@@ -694,8 +713,7 @@ final class AppModel {
   func islandTapped() {
     switch islandLayout {
     case .collapsed:
-      islandLayout = .live
-      armIslandCollapse()
+      openIslandFromBubble()
     case .live:
       islandCollapseTask?.cancel()
       islandLayout = .expanded
@@ -704,6 +722,63 @@ final class AppModel {
     case .typing:
       break
     }
+  }
+
+  /// A click on the orb: it opens the card from the orb alone, and closes it (Live or Expanded)
+  /// back to the orb, so the card can always be put away with one click.
+  func islandOrbTapped() {
+    guard !isIslandGathering else { return }
+    switch islandLayout {
+    case .collapsed:
+      openIslandFromBubble()
+    case .live, .expanded:
+      closeIsland()
+    case .typing:
+      break
+    }
+  }
+
+  /// How long the drops take to merge before the card moves, and how long after it moves
+  /// they stay merged (the card's spring, almost) before they bloom again.
+  static let islandMergeDelay = Duration.milliseconds(260)
+  static let islandBloomDelay = Duration.milliseconds(420)
+
+  /// The drops merge into one bubble, the card grows out of it, and the drops come back.
+  private func openIslandFromBubble() {
+    islandChoreography?.cancel()
+    isIslandGathering = true
+    islandChoreography = Task { [weak self] in
+      try? await Task.sleep(for: Self.islandMergeDelay)
+      guard !Task.isCancelled, let self else { return }
+      self.islandLayout = .live
+      self.armIslandCollapse()
+      try? await Task.sleep(for: Self.islandBloomDelay)
+      guard !Task.isCancelled else { return }
+      self.isIslandGathering = false
+    }
+  }
+
+  /// The same, backwards: the drops merge, the card shrinks into the bubble, the drops return.
+  private func closeIsland() {
+    guard islandLayout != .collapsed else { return }
+    islandCollapseTask?.cancel()
+    islandChoreography?.cancel()
+    isIslandGathering = true
+    islandChoreography = Task { [weak self] in
+      try? await Task.sleep(for: Self.islandMergeDelay)
+      guard !Task.isCancelled, let self else { return }
+      self.collapseIslandNow()
+      try? await Task.sleep(for: Self.islandBloomDelay)
+      guard !Task.isCancelled else { return }
+      self.isIslandGathering = false
+    }
+  }
+
+  /// Something new to show while the drops were merging: the card stays as it is.
+  private func endIslandChoreography() {
+    islandChoreography?.cancel()
+    islandChoreography = nil
+    isIslandGathering = false
   }
 
   /// A click in Expanded. The island never takes keyboard focus outside Typing (the call app
@@ -737,6 +812,7 @@ final class AppModel {
 
   /// Something to show arrived (a card, suggestions, an error): open and start the timer.
   func islandReveal() {
+    endIslandChoreography()
     if islandLayout == .collapsed { islandLayout = .live }
     armIslandCollapse()
   }
@@ -771,6 +847,11 @@ final class AppModel {
   /// timer when they end, so this never has to wait by itself.
   private func collapseIslandIfQuiet() {
     guard islandLayout == .live, !isIslandHovered, !isIslandHeld else { return }
+    closeIsland()
+  }
+
+  private func collapseIslandNow() {
+    islandCollapseTask?.cancel()
     islandLayout = .collapsed
     // What was on the island goes with it.
     showsSayItCard = false
@@ -803,26 +884,66 @@ final class AppModel {
     showsSayItCard = false
   }
 
+  // MARK: Voice
+
+  /// Follows the session's levels to know when someone is speaking, which opens the card at
+  /// once, before any text arrives. It reads what the session already published on the main
+  /// actor, so nothing on the audio path waits for it. Watching stops when the state is
+  /// replaced, and the observation holds it weakly.
+  private func watchVoice(in state: SessionState) {
+    guard self.state === state else { return }
+    let level = withObservationTracking {
+      OrbPhase.voiceLevel(
+        status: state.status, isDictating: isDictating, remoteLevel: state.remoteLevel,
+        micLevel: state.micLevel)
+    } onChange: { [weak self, weak state] in
+      Task { @MainActor [weak self, weak state] in
+        guard let self, let state else { return }
+        self.watchVoice(in: state)
+      }
+    }
+    if let level {
+      voiceGate.hear(level, at: voiceTime)
+    } else {
+      voiceGate.reset()
+    }
+    applyVoice()
+  }
+
+  private var voiceTime: Double { (ContinuousClock.now - voiceEpoch) / .seconds(1) }
+
+  /// Takes the gate's verdict to the island, and waits out a quiet spell that has started.
+  private func applyVoice() {
+    if voiceGate.endsAt != voiceEndsAt {
+      voiceEndTask?.cancel()
+      voiceEndTask = nil
+      voiceEndsAt = voiceGate.endsAt
+      if let endsAt = voiceEndsAt {
+        let wait = Duration.seconds(max(endsAt - voiceTime, 0))
+        voiceEndTask = Task { [weak self] in
+          try? await Task.sleep(for: wait)
+          guard !Task.isCancelled, let self else { return }
+          self.voiceGate.tick(at: max(self.voiceTime, endsAt))
+          self.applyVoice()
+        }
+      }
+    }
+    guard voiceGate.isSpeaking != isVoiceActive else { return }
+    isVoiceActive = voiceGate.isSpeaking
+    // Speech opens a hidden-away card; its end starts the quiet spell that closes it.
+    if isVoiceActive, isIslandVisible { islandReveal() } else { armIslandCollapse() }
+  }
+
   // MARK: Windows
 
-  /// Shows the island, in the display mode from Settings, without activating Akkad (Meet
-  /// keeps focus).
+  /// Shows the island without activating Akkad (Meet keeps focus).
   func showIsland() {
     if islandController == nil {
       islandController = IslandController(model: self, defaults: defaults)
     }
     islandController?.show()
     isIslandVisible = true
-  }
-
-  /// Takes the island off screen (the session, if any, keeps running). The say-it field
-  /// closes first, so focus goes back to the call app.
-  func hideIsland() {
-    if isTypingSayIt { endTypingSayIt() }
-    islandController?.hide()
-    isIslandVisible = false
-    // The pointer can't leave a window that is gone: no hover end will come.
-    isIslandHovered = false
+    if isVoiceActive { islandReveal() }
   }
 
   /// The island's size changed (`islandWindowSize`): its window follows.
@@ -830,12 +951,17 @@ final class AppModel {
     islandController?.layoutDidChange(islandWindowSize)
   }
 
-  /// Floating mode: the orb is being dragged.
+  /// The orb or the card is being dragged. The island keeps its shape meanwhile.
   func islandDragged(_ phase: IslandDragPhase) {
     switch phase {
-    case .began: islandController?.beginDrag()
-    case .moved: islandController?.continueDrag()
-    case .ended: islandController?.endDrag()
+    case .began:
+      isDraggingIsland = true
+      islandController?.beginDrag()
+    case .moved:
+      islandController?.continueDrag()
+    case .ended:
+      islandController?.endDrag()
+      isDraggingIsland = false
     }
   }
 

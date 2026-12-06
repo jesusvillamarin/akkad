@@ -88,17 +88,19 @@ private func silence(milliseconds: Int) -> AudioChunk {
   @Test func publisherSkipsAnUnchangedLevel() {
     var publisher = LevelPublisher()
     let start = ContinuousClock.now
-    // Silence while the published level is already 0: nothing to publish.
+    // Silence while the published levels are already 0: nothing to publish.
     for step in 0..<5 {
       #expect(
         publisher.feed(silence(milliseconds: 100), now: start + .milliseconds(100 * step)) == nil)
     }
-    let steady = fullScale(milliseconds: 100)
-    #expect(publisher.feed(steady, now: start + .seconds(1)) == 1)
-    #expect(publisher.feed(steady, now: start + .seconds(2)) == nil)
+    let steady = sine(dBFS: -5)
+    #expect(publisher.feed(steady, now: start + .seconds(1))?.level == 1)
+    // Once the bands have settled on the steady tone, the same chunk is not news.
+    for step in 1...5 { _ = publisher.feed(steady, now: start + .seconds(1 + step)) }
+    #expect(publisher.feed(steady, now: start + .seconds(7)) == nil)
     // Falling back to 0 is a change and is published.
-    #expect(publisher.feed(silence(milliseconds: 1000), now: start + .seconds(3)) == 0)
-    #expect(publisher.feed(silence(milliseconds: 100), now: start + .seconds(4)) == nil)
+    #expect(publisher.feed(silence(milliseconds: 1000), now: start + .seconds(8)) == .zero)
+    #expect(publisher.feed(silence(milliseconds: 100), now: start + .seconds(9)) == nil)
   }
 
   @Test func publisherKeepsMeteringChunksItDoesNotEmit() {
@@ -111,6 +113,6 @@ private func silence(milliseconds: Int) -> AudioChunk {
         publisher.feed(silence(milliseconds: 10), now: start + .milliseconds(10 * step)) == nil)
     }
     let level = publisher.feed(silence(milliseconds: 10), now: start + .milliseconds(50))
-    #expect(abs((level ?? 0) - (1 - 0.15 * 0.5)) <= 0.03)
+    #expect(abs((level?.level ?? 0) - (1 - 0.15 * 0.5)) <= 0.03)
   }
 }

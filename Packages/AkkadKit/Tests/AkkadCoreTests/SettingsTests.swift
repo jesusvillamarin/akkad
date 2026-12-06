@@ -13,31 +13,33 @@ import Testing
     )
   }
 
-  @Test func displayModeDefaultsToNotch() {
-    #expect(makeSettings().displayMode == .notch)
-  }
-
-  @Test func oldSettingsWithoutDisplayModeDecode() throws {
-    var settings = makeSettings()
-    settings.llmModel = "claude-sonnet-5-5"
-    settings.effort = .high
-    settings.debugLatencyLog = true
+  /// Builds saved settings as an older build would have: with the keys changed.
+  private func decode(_ settings: AppSettings, changing change: (inout [String: Any]) -> Void)
+    throws -> AppSettings
+  {
     var object = try #require(
       JSONSerialization.jsonObject(with: JSONEncoder().encode(settings)) as? [String: Any])
-    #expect(object["displayMode"] != nil)
-    object["displayMode"] = nil
-    let old = try JSONDecoder().decode(
+    change(&object)
+    return try JSONDecoder().decode(
       AppSettings.self, from: JSONSerialization.data(withJSONObject: object))
-    #expect(old.displayMode == .notch)
-    #expect(old == settings)
   }
 
-  @Test func displayModeRoundTrips() throws {
+  /// The island has one mode now; settings saved with the old choice still load.
+  @Test(arguments: ["notch", "floating", "something else"])
+  func settingsSavedWithADisplayModeStillLoad(mode: String) throws {
     var settings = makeSettings()
-    settings.displayMode = .floating
-    let data = try JSONEncoder().encode(settings)
-    let decoded = try JSONDecoder().decode(AppSettings.self, from: data)
-    #expect(decoded.displayMode == .floating)
-    #expect(decoded == settings)
+    settings.llmModel = "claude-sonnet-5-5"
+    settings.debugLatencyLog = true
+    #expect(try decode(settings) { $0["displayMode"] = mode } == settings)
+  }
+
+  @Test func theDisplayModeIsNoLongerSaved() throws {
+    _ = try decode(makeSettings()) { #expect($0["displayMode"] == nil) }
+  }
+
+  @Test func oldSettingsWithoutEffortDecode() throws {
+    var settings = makeSettings()
+    settings.effort = .high
+    #expect(try decode(settings) { $0["effort"] = nil }.effort == .low)
   }
 }
