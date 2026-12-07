@@ -10,8 +10,11 @@ import SwiftUI
 struct IslandAnimationPreview: View {
   let animation: IslandAnimation
   let speed: IslandAnimationSpeed
+  /// The stage's size. The island fills its width, above a strip for the two tags.
+  var size = CGSize(width: 272, height: 154)
 
-  static let stageSize = CGSize(width: 300, height: 170)
+  /// Room under the island for the tags.
+  private static let tagStrip: CGFloat = 30
   /// How long the open card stays before closing, and the orb rests before the next open.
   private static let hold = 1.0
   private static let rest = 0.8
@@ -28,14 +31,20 @@ struct IslandAnimationPreview: View {
 
   var body: some View {
     ZStack(alignment: .top) {
-      LinearGradient(
-        colors: [Color(white: 0.30), Color(white: 0.15)], startPoint: .top, endPoint: .bottom)
+      // Lighter than the page, so the island's black card reads against it.
+      RadialGradient(
+        colors: [Color(white: 0.17), Color(white: 0.075)], center: .top, startRadius: 0,
+        endRadius: size.width * 0.75)
       if isLive {
         island
       }
+      tags
     }
-    .frame(width: Self.stageSize.width, height: Self.stageSize.height)
-    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+    .frame(width: size.width, height: size.height)
+    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(Color.white.opacity(0.06)))
     .allowsHitTesting(false)
     .accessibilityHidden(true)
     .background(WindowVisibilityReader(isVisible: $isWindowVisible))
@@ -49,20 +58,35 @@ struct IslandAnimationPreview: View {
     }
   }
 
+  /// "Preview" on the left, the style and speed on the right, along the bottom.
+  private var tags: some View {
+    HStack(spacing: 7) {
+      Circle().fill(Color(red: 156 / 255, green: 203 / 255, blue: 1)).frame(width: 6, height: 6)
+      Text("Preview")
+      Spacer(minLength: 8)
+      Text("\(animation.label) · \(speed.label)")
+    }
+    .font(.system(size: 11))
+    .foregroundStyle(Color.white.opacity(0.62))
+    .padding(.horizontal, 14)
+    .frame(height: Self.tagStrip)
+    .frame(maxHeight: .infinity, alignment: .bottom)
+  }
+
   /// The island at the notch, scaled down so the open card fills the stage's width.
   private var island: some View {
     let room = IslandPlacement.lightRoom
     let open = IslandMetrics.size(layout: .live, hasTerms: false, hasCard: false)
     let scale = min(
-      (Self.stageSize.width - 24) / IslandMetrics.width,
-      (Self.stageSize.height - 8) / open.height)
+      (size.width - 24) / IslandMetrics.width,
+      (size.height - Self.tagStrip - 8) / open.height)
     return IslandSurface(inputs: inputs, actions: .none)
       .padding(.top, room)
       .environment(\.islandPose, IslandPose())
       .frame(width: IslandMetrics.width, height: room + IslandMetrics.tallestIsland, alignment: .top)
       .scaleEffect(scale, anchor: .top)
       .offset(y: -room * scale)
-      .frame(width: Self.stageSize.width, height: Self.stageSize.height, alignment: .top)
+      .frame(width: size.width, height: size.height, alignment: .top)
   }
 
   /// Open, hold, close, rest, until the task is cancelled. Each move runs as the app's does:
@@ -116,8 +140,9 @@ struct IslandAnimationPreview: View {
 }
 
 /// Whether the view's window is on screen and not fully covered, from AppKit's occlusion
-/// state, so the preview stops when Settings is hidden, minimised or behind other windows.
-private struct WindowVisibilityReader: NSViewRepresentable {
+/// state, so the preview and the latency readout stop when Settings is hidden, minimised or
+/// behind other windows.
+struct WindowVisibilityReader: NSViewRepresentable {
   @Binding var isVisible: Bool
 
   func makeNSView(context: Context) -> Probe {

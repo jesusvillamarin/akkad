@@ -4,6 +4,29 @@ import Testing
 @testable import AkkadCore
 
 @Suite struct LatencyLogTests {
+  @Test func latestIsTheSampleMarkedLastInTime() async {
+    let log = LatencyLog()
+    let base = ContinuousClock.now
+    let late = UUID()
+    let early = UUID()
+    let orphan = UUID()
+
+    // The later turn is marked first: order of calls doesn't decide, the instants do.
+    await log.mark(.speechEnded, turn: late, at: base + .seconds(10))
+    await log.mark(.committed, turn: late, at: base + .milliseconds(10_300))
+    await log.mark(.speechEnded, turn: early, at: base)
+    await log.mark(.committed, turn: early, at: base + .seconds(2))
+    await log.mark(.translated, turn: early, at: base + .milliseconds(2_400))
+    // No speech end: not a sample.
+    await log.mark(.translated, turn: orphan, at: base + .seconds(20))
+
+    let latest = await log.latest()
+    #expect(latest[.committed] == .milliseconds(300))
+    #expect(latest[.translated] == .milliseconds(2_400))
+    #expect(latest[.speechEnded] == nil)
+    #expect(latest[.firstSuggestionToken] == nil)
+  }
+
   @Test func p50OfTwoTurnsIsTheirMean() async {
     let log = LatencyLog()
     let base = ContinuousClock.now

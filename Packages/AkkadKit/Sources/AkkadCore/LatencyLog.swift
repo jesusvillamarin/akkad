@@ -57,6 +57,21 @@ public actor LatencyLog {
     return samples.mapValues(Self.stat)
   }
 
+  /// The most recent sample of each event: the time from its id's `speechEnded` to the event,
+  /// for the id whose event was marked last (by its instant, not by call order). Ids without a
+  /// `speechEnded` mark are ignored.
+  public func latest() -> [LatencyEvent: Duration] {
+    var newest: [LatencyEvent: (at: ContinuousClock.Instant, sample: Duration)] = [:]
+    for events in marks.values {
+      guard let start = events[.speechEnded] else { continue }
+      for (event, instant) in events where event != .speechEnded {
+        if let current = newest[event], current.at >= instant { continue }
+        newest[event] = (instant, start.duration(to: instant))
+      }
+    }
+    return newest.mapValues(\.sample)
+  }
+
   private static func stat(_ values: [Duration]) -> LatencyStat {
     let sorted = values.sorted()
     let middle = sorted.count / 2
