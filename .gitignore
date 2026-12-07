@@ -22,3 +22,8 @@ Config/Local.xcconfig
 .superpowers/
 .claude/settings.local.json
 .claude/.cc-writes/
+
+# Founder-only material (kept locally, not published)
+/CLAUDE.md
+/docs/plans/
+/docs/design/
