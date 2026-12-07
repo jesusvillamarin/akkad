@@ -2,6 +2,10 @@
 
 **Live translation for your calls, in a tiny orb at the top of your screen.**
 
+<p align="center">
+  <img src="docs/assets/akkad-island.gif" width="640" alt="Akkad's orb near the notch: its drops boil, build the translation card out of light, and fold back into the orb">
+</p>
+
 Akkad is a native macOS app that translates a Google Meet call as it happens. You hear the other
 person as usual; Akkad shows their words translated, sentence by sentence, in a small orb near
 the notch that opens into a card. It explains hard terms, suggests what you could say next, and,
