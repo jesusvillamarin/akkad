@@ -71,8 +71,11 @@ struct IslandMotionLayer: ViewModifier {
   func body(content: Content) -> some View {
     // Paused at rest: no tick, no frame, nothing drawn.
     TimelineView(
-      .animation(minimumInterval: IslandFrameRate.transitionInterval, paused: transition == nil)) { context in
-      let frame = transition.map { renderer.frame($0, at: context.date, geometry: geometry, orb: orb) }
+      .animation(minimumInterval: IslandFrameRate.transitionInterval, paused: transition == nil)
+    ) { context in
+      let frame = transition.map {
+        renderer.frame($0, at: context.date, geometry: geometry, orb: orb)
+      }
       content
         .environment(\.islandOutline, frame.map { _ in renderer.outline })
         .environment(\.islandReveal, frame.map { CGFloat($0.content) } ?? 1)
@@ -92,7 +95,8 @@ struct IslandMotionLayer: ViewModifier {
       .fill(.white)
       .colorEffect(
         ShaderLibrary.akkadOrbInMotion(
-          .floatArray(renderer.lightParameters), .floatArray(renderer.lights)))
+          .floatArray(renderer.lightParameters), .floatArray(renderer.lights))
+      )
       .frame(width: rect.width, height: rect.height)
       .offset(x: rect.midX, y: edge == .top ? inset + rect.minY : rect.maxY - inset)
       .allowsHitTesting(false)

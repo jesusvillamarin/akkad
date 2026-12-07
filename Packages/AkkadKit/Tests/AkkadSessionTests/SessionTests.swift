@@ -753,7 +753,12 @@ private func suggestions(_ texts: String...) -> AssistResult {
     await reader.value
   }
 
-  @Test func paddingMatchesWallClockTimeOnTheLiveClock() async throws {
+  // Real wall-clock timing: shared CI runners are too loaded for a 10% bound, so it runs locally.
+  @Test(
+    .disabled(
+      if: ProcessInfo.processInfo.environment["CI"] != nil, "wall-clock timing is unreliable on CI")
+  )
+  func paddingMatchesWallClockTimeOnTheLiveClock() async throws {
     let (capture, input) = AsyncStream.makeStream(of: AudioChunk.self)
     let started = ContinuousClock.now
     let padded = Lane.padded(capture, clock: .live, padding: .remote)

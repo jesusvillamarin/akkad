@@ -138,7 +138,8 @@ public final class IslandParticleField {
       let peel = 0.1 + inward * 0.41 + jitter * 0.16
       let curve = CGFloat(random.next() * 2 - 1) * 36
       let offset = CGPoint(
-        x: CGFloat(random.next() * 2 - 1) * 0.22 * side, y: CGFloat(random.next() * 2 - 1) * 0.22 * side)
+        x: CGFloat(random.next() * 2 - 1) * 0.22 * side,
+        y: CGFloat(random.next() * 2 - 1) * 0.22 * side)
       return Particle(
         target: target, reach: reach, emit: 0.08 + reach * 0.55 + jitter * 0.08,
         peel: min(peel, Self.maxPeel), curve: curve, jitter: offset,
@@ -199,7 +200,8 @@ public final class IslandParticleField {
       for drop in 0..<OrbDrops.count {
         let centre = OrbDrops.centre(drop, at)
         let facing =
-          Double(centre.x * to.x + centre.y * to.y) / max(Double(hypot(centre.x, centre.y) * length), 1e-4)
+          Double(centre.x * to.x + centre.y * to.y)
+          / max(Double(hypot(centre.x, centre.y) * length), 1e-4)
         if facing > bestFacing {
           bestFacing = facing
           best = drop
@@ -390,7 +392,9 @@ public final class IslandParticleField {
           }
           let start = CGPoint(x: CGFloat(from[index * 3]), y: CGFloat(from[index * 3 + 1]))
           let e = flight * flight * (3 - 2 * flight)
-          track(index, along(start, .zero, e, 0), radius: mix(Double(from[index * 3 + 2]), 0.12, smooth(0, 0.2, t)))
+          track(
+            index, along(start, .zero, e, 0),
+            radius: mix(Double(from[index * 3 + 2]), 0.12, smooth(0, 0.2, t)))
           continue
         case .settled:
           tile0 = (fromCells[cell], fromCells[cell + 1], fromCells[cell + 2], fromCells[cell + 3])
@@ -534,7 +538,8 @@ enum OrbDrops {
     let jitter = frame.boil * 0.06
     let x = ring.x * spread * (1 - g) + jitter * sin(clock * (13 + fi) + fi * 1.7)
     let y = ring.y * spread * (1 - g) + jitter * cos(clock * (11 + 1.6 * fi) + fi)
-    let own = size(i) * frame.shrink * (1 + frame.boil * 0.16 * sin(clock * (9 + 1.3 * fi) + fi * 2))
+    let own =
+      size(i) * frame.shrink * (1 + frame.boil * 0.16 * sin(clock * (9 + 1.3 * fi) + fi * 2))
     let radius = mix(own, OrbMorph.dropRadius * frame.swell, g)
     return (CGPoint(x: x, y: y), CGFloat(radius))
   }

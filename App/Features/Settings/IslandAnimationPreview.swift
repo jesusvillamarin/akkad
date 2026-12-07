@@ -44,7 +44,8 @@ struct IslandAnimationPreview: View {
     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     .overlay(
       RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .strokeBorder(Color.white.opacity(0.06)))
+        .strokeBorder(Color.white.opacity(0.06))
+    )
     .allowsHitTesting(false)
     .accessibilityHidden(true)
     .background(WindowVisibilityReader(isVisible: $isWindowVisible))
@@ -83,7 +84,9 @@ struct IslandAnimationPreview: View {
     return IslandSurface(inputs: inputs, actions: .none)
       .padding(.top, room)
       .environment(\.islandPose, IslandPose())
-      .frame(width: IslandMetrics.width, height: room + IslandMetrics.tallestIsland, alignment: .top)
+      .frame(
+        width: IslandMetrics.width, height: room + IslandMetrics.tallestIsland, alignment: .top
+      )
       .scaleEffect(scale, anchor: .top)
       .offset(y: -room * scale)
       .frame(width: size.width, height: size.height, alignment: .top)

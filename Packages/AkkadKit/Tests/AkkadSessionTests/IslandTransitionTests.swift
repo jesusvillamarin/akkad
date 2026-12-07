@@ -39,7 +39,9 @@ private func isRestingLight(_ frame: IslandTransitionFrame) -> Bool {
 }
 
 /// How much of the card `frame`'s outline covers, sampled on a grid of points.
-private func covered(_ frame: IslandTransitionFrame, _ g: IslandTransitionGeometry, field: IslandParticleField? = nil) -> Double {
+private func covered(
+  _ frame: IslandTransitionFrame, _ g: IslandTransitionGeometry, field: IslandParticleField? = nil
+) -> Double {
   var inside = 0
   var total = 0
   for x in stride(from: g.card.minX + 20, to: g.card.maxX - 20, by: 9) {
@@ -70,7 +72,9 @@ private func covered(_ frame: IslandTransitionFrame, _ g: IslandTransitionGeomet
 struct IslandTransitionTests {
   @Test(arguments: styles)
   func openingStartsAtTheRestingOrbAndEndsAtTheWholeCard(style: IslandTransition.Style) {
-    for g in [geometry(), geometry(upward: true, docked: false), geometry(shift: -90, docked: false)] {
+    for g in [
+      geometry(), geometry(upward: true, docked: false), geometry(shift: -90, docked: false),
+    ] {
       let all = frames(style, opening: true, geometry: g)
       let first = all.first!
       let last = all.last!
@@ -86,7 +90,9 @@ struct IslandTransitionTests {
 
   @Test(arguments: styles)
   func closingStartsAtTheWholeCardAndEndsAtTheRestingOrb(style: IslandTransition.Style) {
-    for g in [geometry(), geometry(upward: true, docked: false), geometry(shift: 120, docked: false)] {
+    for g in [
+      geometry(), geometry(upward: true, docked: false), geometry(shift: 120, docked: false),
+    ] {
       let all = frames(style, opening: false, geometry: g)
       let first = all.first!
       let last = all.last!
@@ -154,7 +160,8 @@ struct IslandTransitionTests {
     let normal = IslandTransition(style: .particles, opening: true, at: 0)
     let quick = IslandTransition(style: .particles, opening: true, at: 0, quick: true)
     #expect(quick.endTime < normal.endTime * 0.7)
-    #expect(abs(quick.position(at: 0.5) - normal.position(at: 0.5 * IslandTransition.quickSpeed)) < 1e-9)
+    #expect(
+      abs(quick.position(at: 0.5) - normal.position(at: 0.5 * IslandTransition.quickSpeed)) < 1e-9)
   }
 
   /// No discontinuity at a turn, at any point of either direction, in any style: from the frame
@@ -176,7 +183,8 @@ struct IslandTransitionTests {
         let ti = all.firstIndex { $0.turned } ?? 0
         for (i, (a, b)) in zip(all, all.dropFirst()).enumerated() {
           let s = Steps(a.frame, b.frame)
-          #expect(s.within(fastest), "\(style) \(opening) \(share), \(i + 1 - ti) frames after the turn")
+          #expect(
+            s.within(fastest), "\(style) \(opening) \(share), \(i + 1 - ti) frames after the turn")
           #expect(lightsFollow(a.lights, b.lights, within: 1.6), "\(style) \(opening) \(share)")
         }
         // It ends at the other end, at rest.
@@ -214,23 +222,23 @@ struct IslandTransitionTests {
   /// the light, not for a frame.
   @Test func theBridgesGlassIsGoneBeforeItsBlobReachesTheLight() {
     for height in [268.0, 140.0] {
-    let g = IslandTransitionGeometry(
-      cardSize: CGSize(width: 560, height: height), orbInset: 60, shift: 0, nearRadius: 14,
-      farRadius: 32, growsUpward: false, isDocked: true, unit: 42)
-    for opening in [true, false] {
-      for frame in frames(.bridge, opening: opening, geometry: g) {
-        guard case .bridge(let orb, _, let rect, _, _, _, _) = frame.outline else { continue }
-        // The light's soft edge, with room to spare: a faint disc showed at 1.4 times.
-        let light = g.dropRadius * CGFloat(max(frame.swell, 1)) * 2.2
-        let dx = max(rect.minX - orb.x, 0, orb.x - rect.maxX)
-        let dy = max(rect.minY - orb.y, 0, orb.y - rect.maxY)
-        // The blob, before it spreads into the card (which holds the orb).
-        let isBlob = rect.width < 2 * 46 + 8
-        if isBlob, hypot(dx, dy) < light {
-          #expect(frame.glass < 0.01, "\(opening): blob \(rect) with glass \(frame.glass)")
+      let g = IslandTransitionGeometry(
+        cardSize: CGSize(width: 560, height: height), orbInset: 60, shift: 0, nearRadius: 14,
+        farRadius: 32, growsUpward: false, isDocked: true, unit: 42)
+      for opening in [true, false] {
+        for frame in frames(.bridge, opening: opening, geometry: g) {
+          guard case .bridge(let orb, _, let rect, _, _, _, _) = frame.outline else { continue }
+          // The light's soft edge, with room to spare: a faint disc showed at 1.4 times.
+          let light = g.dropRadius * CGFloat(max(frame.swell, 1)) * 2.2
+          let dx = max(rect.minX - orb.x, 0, orb.x - rect.maxX)
+          let dy = max(rect.minY - orb.y, 0, orb.y - rect.maxY)
+          // The blob, before it spreads into the card (which holds the orb).
+          let isBlob = rect.width < 2 * 46 + 8
+          if isBlob, hypot(dx, dy) < light {
+            #expect(frame.glass < 0.01, "\(opening): blob \(rect) with glass \(frame.glass)")
+          }
         }
       }
-    }
     }
   }
 
@@ -284,7 +292,8 @@ struct IslandTransitionTests {
       .particles, opening: false, position: 0.4, geometry: g, field: field)
     #expect(early.lightCount > 0)
     let pop = IslandTransitionFrame.make(
-      .particles, opening: false, position: IslandParticleField.burstSeconds, geometry: g, field: field)
+      .particles, opening: false, position: IslandParticleField.burstSeconds, geometry: g,
+      field: field)
     let inside = OrbMorph.dropRadius * pop.swell
     for index in 0..<pop.lightCount {
       let x = Double(field.lights[3 * index])
@@ -324,7 +333,8 @@ struct IslandTransitionTests {
   @Test func reduceMotionIsAShortCrossfade() {
     #expect(IslandTransition.Style(.particles, reduceMotion: true) == .fade)
     #expect(IslandTransition.duration(.fade, opens: true) <= 0.2)
-    let half = IslandTransitionFrame.make(.fade, opening: true, position: 0.075, geometry: geometry())
+    let half = IslandTransitionFrame.make(
+      .fade, opening: true, position: 0.075, geometry: geometry())
     #expect(half.glass > 0.3 && half.glass < 0.7)
     #expect(isRestingLight(half))
   }
@@ -370,7 +380,10 @@ private func turnedFrames(
     field.prepare(began: transition.began, drift: 3 + time * 1.8, turned: transition.turned)
     let frame = IslandTransitionFrame.make(
       transition, at: time, geometry: g, drift: 3 + time * 1.8, field: field, from: from)
-    drawn.append(Drawn(frame: frame, lights: style == .particles ? field.lights : [], turned: hasTurned, field: field))
+    drawn.append(
+      Drawn(
+        frame: frame, lights: style == .particles ? field.lights : [], turned: hasTurned,
+        field: field))
     shown = frame
     if transition.isFinished(at: time) { break }
     time += step

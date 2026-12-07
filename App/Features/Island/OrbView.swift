@@ -54,8 +54,9 @@ struct OrbView: View {
           } else {
             OrbAnimatedCanvas(
               phase: phase, remote: remote, mic: mic, isInTransition: isInTransition,
-              shared: shared, side: side)
-              .opacity(isInTransition ? 0 : 1)
+              shared: shared, side: side
+            )
+            .opacity(isInTransition ? 0 : 1)
           }
         }
         .frame(width: side, height: side)
