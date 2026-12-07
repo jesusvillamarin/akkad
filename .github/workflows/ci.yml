@@ -17,7 +17,7 @@ jobs:
   lint:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Swift toolchain
         run: swift --version
       - name: Lint
@@ -28,7 +28,7 @@ jobs:
     # A hang fails the job instead of running for hours.
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Swift toolchain
         run: swift --version
       - name: Test AkkadKit
@@ -42,7 +42,7 @@ jobs:
   build-app:
     runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Generate Xcode project
         run: scripts/bootstrap.sh
       - name: Build app (unsigned)
