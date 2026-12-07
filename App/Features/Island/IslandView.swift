@@ -7,7 +7,7 @@ import SwiftUI
 // MARK: Layout and measurements
 
 /// The shapes the island takes (design "The island"). `AppModel.islandLayout` holds the
-/// current one; the window reads `AppModel.islandSize` / `islandWindowSize` to follow it.
+/// current one.
 enum IslandLayout: Equatable, Sendable {
   /// Just the orb.
   case collapsed
@@ -182,8 +182,8 @@ struct IslandInputs {
   var isRunning = true
   var isBusy = false
   var isDictating = false
-  /// The drops are merged into one bubble, as the card opens out of it or closes into it.
-  var isGathering = false
+  /// The card opening out of the orb or closing back into it, while it runs.
+  var transition: IslandTransition?
   /// Why the last Start did nothing, for the attention area.
   var setupMessage: String?
   /// "Listening · Chrome · EN → ES · On-device", under the orb in Expanded.
@@ -280,7 +280,7 @@ extension IslandInputs {
       isRunning: model.isRunning,
       isBusy: model.isBusy,
       isDictating: model.isDictating,
-      isGathering: model.isIslandGathering,
+      transition: model.islandTransition,
       setupMessage: model.setupMessage,
       statusLine: Self.statusLine(model: model),
       myLanguage: settings.languagePair.mine.setupName,
@@ -390,15 +390,13 @@ private struct IslandWatchers: ViewModifier {
         if needsAttention { model.islandReveal() }
       }
       .onChange(of: model.isIslandHeld) { model.islandHoldChanged() }
-      // The window follows the island's size.
-      .onChange(of: model.islandWindowSize) { model.islandWindowSizeChanged() }
   }
 }
 
-/// The island drawn from plain values, filling whatever window it is hosted in: the window
-/// follows `IslandMetrics` and is pinned to the orb (`IslandPlacement.windowFrame`), so the
-/// island hangs from the window's top centre, or from its bottom centre when it grew upward.
-/// The orb is drawn there in every layout, and the card grows out of it.
+/// The island drawn from plain values, filling whatever window it is hosted in: the window is
+/// pinned to the orb (`IslandPlacement.windowFrame`), so the island hangs from the window's
+/// top centre, or from its bottom centre when it grew upward. The orb is drawn there in every
+/// layout, and the card opens out of it and closes back into it (`IslandMotionLayer`).
 struct IslandSurface: View {
   let inputs: IslandInputs
   let actions: IslandActions
@@ -408,10 +406,24 @@ struct IslandSurface: View {
   @State private var areBubblesHovered = false
   /// Kept when the field closes without submitting (for example a click into Meet).
   @State private var draft = ""
+  /// The card's layout before it began closing, so a closing card keeps what it showed.
+  @State private var lastOpenLayout = IslandLayout.live
+  /// The orb's motion, shared by the orb and the light of a transition.
+  @State private var orbMotion = OrbAnimatorBox()
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-  private var layout: IslandLayout { inputs.layout }
-  private var isOpen: Bool { layout != .collapsed }
+  /// Whether the card is open, or opening.
+  private var isOpen: Bool { inputs.layout != .collapsed }
+  /// What the card shows: its layout, or the one it had while it closes.
+  private var layout: IslandLayout { isOpen ? inputs.layout : lastOpenLayout }
+  /// The card is on screen: open, or on its way in or out.
+  private var showsCard: Bool { isOpen || inputs.transition != nil }
+  private var cardSize: CGSize {
+    IslandMetrics.size(
+      layout: layout, hasTerms: !inputs.terms.isEmpty, hasCard: inputs.showsSayItCard)
+  }
+  /// A transition the orb's light takes part in (Reduce Motion's crossfade leaves it alone).
+  private var movesTheOrb: Bool { inputs.transition.map { $0.style != .fade } ?? false }
   private var isUpward: Bool { pose.growsUpward }
   /// The window's edge the island hangs from.
   private var edge: Alignment { isUpward ? .bottom : .top }
@@ -435,8 +447,9 @@ struct IslandSurface: View {
       // The bubbles grow away from the orb: under the card, or above it when it grew upward.
       VStack(spacing: IslandMetrics.bubbleGap) {
         if isUpward { bubbles }
-        if isOpen {
-          card.transition(growOut)
+        if showsCard {
+          // The card comes and goes through its outline (`IslandMotionLayer`).
+          card.transition(.identity)
         }
         if !isUpward { bubbles }
       }
@@ -444,10 +457,21 @@ struct IslandSurface: View {
       orb
     }
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: edge)
-    .animation(
-      reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
-      value: FrameKey(layout: layout, size: inputs.size)
+    .modifier(
+      IslandMotionLayer(
+        transition: inputs.transition,
+        geometry: IslandTransitionGeometry(cardSize: cardSize, pose: pose), orb: orbMotion,
+        edge: isUpward ? .bottom : .top)
     )
+    // Live and Expanded spring into each other. Opening and closing have their own clock, which
+    // nothing may race.
+    .animation(
+      inputs.transition != nil ? nil : reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
+      value: FrameKey(layout: layout, size: cardSize)
+    )
+    .onChange(of: inputs.layout) { _, layout in
+      if layout != .collapsed { lastOpenLayout = layout }
+    }
     .onChange(of: isHovered) { _, isHovered in
       actions.setHovered(isHovered)
     }
@@ -468,6 +492,8 @@ struct IslandSurface: View {
       onDismiss: actions.dismissSuggestions
     )
     .onHover { areBubblesHovered = $0 }
+    // They are the card's: they fade out before a close's main motion and in after an open's.
+    .modifier(IslandRevealFade())
   }
 
   // MARK: Orb
@@ -477,7 +503,8 @@ struct IslandSurface: View {
   private var orb: some View {
     IslandOrb(
       state: inputs.state, status: inputs.status, isDictating: inputs.isDictating,
-      diameter: IslandMetrics.orbDiameter, takesClicks: !isOpen, gathered: inputs.isGathering
+      diameter: IslandMetrics.orbDiameter, takesClicks: !isOpen, shared: orbMotion,
+      isInTransition: movesTheOrb
     )
     .frame(width: IslandMetrics.restingSide, height: IslandMetrics.restingSide)
     .modifier(
@@ -489,6 +516,9 @@ struct IslandSurface: View {
     // `restingSide` is centred on the orb, which sits `orbInset` from the edge.
     .padding(edgeInset, IslandPlacement.orbInset - IslandMetrics.restingSide / 2)
     .offset(x: isOpen ? pose.shift : 0)
+    // Under Reduce Motion the orb slides with the crossfade; otherwise the transition's light
+    // draws it moving, and this canvas waits, hidden, where it ends.
+    .animation(reduceMotion ? .easeOut(duration: 0.15) : nil, value: isOpen)
     .accessibilityAction(named: accessibilityActionName) { actions.tap() }
   }
 
@@ -503,14 +533,15 @@ struct IslandSurface: View {
   }
 
   private var card: some View {
-    let size = inputs.size
+    let size = cardSize
     let shape = cardShape
     return
       content
-      .modifier(RevealFade())
+      .modifier(IslandRevealFade())
       .frame(width: size.width, height: size.height, alignment: edge)
       .clipShape(shape)
       .islandGlass(in: shape)
+      .modifier(IslandCardOutline())
       .modifier(IslandHandle(area: shape, actions: actions, tap: actions.tap))
       .onHover { isCardHovered = $0 }
       .accessibilityElement(children: .contain)
@@ -519,25 +550,6 @@ struct IslandSurface: View {
 
   private var accessibilityActionName: String {
     layout == .collapsed ? "Open" : layout == .expanded ? "Collapse" : "Expand"
-  }
-
-  /// The card grows out of the bubble the drops merged into, from the inside out, and shrinks
-  /// back into it.
-  private var growOut: AnyTransition {
-    guard !reduceMotion else { return .opacity }
-    let size = inputs.size
-    // The orb's centre in the card's own space: centred unless the card slid aside to stay on
-    // screen, and `orbInset` from the edge it grows away from.
-    let anchor = CGPoint(
-      x: size.width / 2 - pose.shift,
-      y: isUpward ? size.height - IslandPlacement.orbInset : IslandPlacement.orbInset)
-    let topRadius = pose.isDocked ? IslandMetrics.dockedTopRadius : IslandMetrics.cornerRadius
-    func reveal(_ progress: CGFloat) -> BubbleReveal {
-      BubbleReveal(
-        progress: progress, anchor: anchor, topRadius: topRadius,
-        bottomRadius: IslandMetrics.cornerRadius)
-    }
-    return .modifier(active: reveal(0), identity: reveal(1))
   }
 
   /// Everything in the card but the orb: the orb's row with the controls, then the
@@ -656,81 +668,6 @@ struct IslandSurface: View {
   }
 }
 
-// MARK: Bubble reveal
-
-extension EnvironmentValues {
-  /// How far the card has grown out of its bubble: 0 the bubble, 1 the whole card.
-  @Entry fileprivate var islandReveal: CGFloat = 1
-}
-
-/// The card's shape while it grows out of the bubble (or shrinks back into it): a circle at the
-/// orb that grows, edge by edge, into the card's rounded rectangle.
-private struct BubbleShape: Shape {
-  /// The bubble's width: the gathered drop and a little of its glow.
-  static let diameter: CGFloat = 34
-
-  var progress: CGFloat
-  /// The orb's centre, in the card's space.
-  let anchor: CGPoint
-  let topRadius: CGFloat
-  let bottomRadius: CGFloat
-
-  var animatableData: CGFloat {
-    get { progress }
-    set { progress = newValue }
-  }
-
-  func path(in rect: CGRect) -> Path {
-    let amount = min(max(progress, 0), 1.08)
-    let half = Self.diameter / 2
-    func mix(_ from: CGFloat, _ to: CGFloat) -> CGFloat { from + (to - from) * amount }
-    let minX = mix(anchor.x - half, rect.minX)
-    let maxX = mix(anchor.x + half, rect.maxX)
-    let minY = mix(anchor.y - half, rect.minY)
-    let maxY = mix(anchor.y + half, rect.maxY)
-    let box = CGRect(x: minX, y: minY, width: max(maxX - minX, 0), height: max(maxY - minY, 0))
-    let limit = min(box.width, box.height) / 2
-    let top = min(mix(half, topRadius), limit)
-    let bottom = min(mix(half, bottomRadius), limit)
-    return UnevenRoundedRectangle(
-      topLeadingRadius: top, bottomLeadingRadius: bottom, bottomTrailingRadius: bottom,
-      topTrailingRadius: top, style: .continuous
-    ).path(in: box)
-  }
-}
-
-/// The transition: the card, glass and all, seen through the growing bubble.
-private struct BubbleReveal: ViewModifier, @preconcurrency Animatable {
-  var progress: CGFloat
-  let anchor: CGPoint
-  let topRadius: CGFloat
-  let bottomRadius: CGFloat
-
-  var animatableData: CGFloat {
-    get { progress }
-    set { progress = newValue }
-  }
-
-  func body(content: Content) -> some View {
-    content
-      .mask(
-        BubbleShape(
-          progress: progress, anchor: anchor, topRadius: topRadius, bottomRadius: bottomRadius)
-      )
-      .environment(\.islandReveal, progress)
-  }
-}
-
-/// What is written on the card shows once the bubble has grown, and goes before it shrinks.
-private struct RevealFade: ViewModifier {
-  @Environment(\.islandReveal) private var reveal
-
-  func body(content: Content) -> some View {
-    let x = min(max((reveal - 0.35) / 0.4, 0), 1)
-    content.opacity(x * x * (3 - 2 * x))
-  }
-}
-
 // MARK: Handle
 
 /// The orb and the card are the island's handles: a press that stays within `threshold` is a
@@ -781,8 +718,9 @@ private struct IslandOrb: View {
   let diameter: CGFloat
   /// At rest the orb has nothing behind it and takes its own clicks; in the card, the card does.
   let takesClicks: Bool
-  /// The drops are held merged into one bubble.
-  let gathered: Bool
+  let shared: OrbAnimatorBox
+  /// The light of a transition draws the orb meanwhile.
+  let isInTransition: Bool
 
   var body: some View {
     let phase = OrbPhase.resolve(
@@ -792,7 +730,7 @@ private struct IslandOrb: View {
     OrbView(
       phase: phase, remote: LaneLevels(level: state.remoteLevel, bands: state.remoteBands),
       mic: LaneLevels(level: state.micLevel, bands: state.micBands), diameter: diameter,
-      takesClicks: takesClicks, gathered: gathered)
+      takesClicks: takesClicks, shared: shared, isInTransition: isInTransition)
   }
 }
 

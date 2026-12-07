@@ -9,6 +9,12 @@
 //
 // Output is premultiplied: the light's colour, with an alpha taken from its brightness (so it
 // reads on a white page too), over a faint dark halo that hugs the shapes.
+//
+// Two entry points share every line of the drawing. `akkadOrb` is the resting orb, and costs
+// what it always has. `akkadOrbInMotion` draws the orb while the island's card opens or closes
+// (`IslandTransitionFrame`): the drops boil, shrink, swell, tremble and burst, and the
+// particles of the Particles style are melted into them, so the orb, its particles and the
+// light they bring to the card are one liquid.
 
 #include <metal_stdlib>
 
@@ -39,7 +45,36 @@ enum OrbParam : int {
   halo,           // the dark halo's strength (contrast on light backgrounds)
   lineHalf,       // half the line's length
   dropRadius,     // the gathered drop's radius
-  paramCount
+  paramCount,
+  // `akkadOrbInMotion` only, after the morph's:
+  centreX = paramCount,  // the orb's centre on the canvas, points
+  centreY,
+  unit,           // the orb's radius, points
+  reach,          // 0 the resting orb's square … 1 the whole canvas
+  boil,           // each drop boiling on its own
+  boilClock,      // the boil's and the tremble's clock, seconds
+  shrink,         // the drops' size while they give their light away
+  swell,          // the gathered drop's size over its resting size
+  tremble,        // the gathered drop trembling as it fills
+  burst,          // the drops thrown past their ring
+  gain,           // brightness over the resting brightness
+  sparkRadius,    // a ring of sparks: its radius and strength
+  sparkAlpha,
+  edge,           // the light fades past this height (the menu bar at the notch)
+  restExtent,     // the resting canvas's half-size, and the circle it is clipped to
+  restClip,
+  particleGain,   // the particles' light away from the drops, over the drops' brightness
+  motionCount
+};
+
+/// How the drops move during an open or close. All zero (and `shrink`, `swell` one) at rest.
+struct Motion {
+  float boil;
+  float clock;
+  float shrink;
+  float swell;
+  float tremble;
+  float burst;
 };
 
 constant int dropCount = 6;
@@ -80,8 +115,10 @@ inline float dropSize(int i) {
 }
 
 /// The drops' scene: each drop drawn toward the anchor as they gather, then all of them
-/// stretched into the one line.
-inline float dropsDistance(float2 u, device const float *p, int n) {
+/// stretched into the one line. `Moving` adds the open/close motion; the resting orb is
+/// compiled without it.
+template <bool Moving>
+inline float dropsDistance(float2 u, device const float *p, int n, Motion m) {
   float t = param(p, n, OrbParam::drift);
   float g = param(p, n, OrbParam::gather);
   float s = param(p, n, OrbParam::stretch);
@@ -92,8 +129,27 @@ inline float dropsDistance(float2 u, device const float *p, int n) {
   float k = 0.14 * (1.0 - 0.85 * g);
   float d = 1e5;
   for (int i = 0; i < dropCount; i++) {
-    float2 c = mix(dropCentre(i, t), anchor, g);
-    float r = mix(dropSize(i), rG, g);
+    float2 c;
+    float r;
+    float wobble = 1.0;
+    if (Moving) {
+      // Each drop boils on its own: it jitters, pulses and wobbles out of step with the others.
+      // Kept in step with `OrbDrops.boiled`, which buds the particles from these edges.
+      float fi = float(i);
+      float bc = m.clock;
+      c = mix(dropCentre(i, t) * (1.0 + m.burst), anchor, g);
+      c += m.boil * 0.06 * float2(sin(bc * (13.0 + fi) + fi * 1.7), cos(bc * (11.0 + 1.6 * fi) + fi));
+      r = mix(dropSize(i) * m.shrink * (1.0 + m.boil * 0.16 * sin(bc * (9.0 + 1.3 * fi) + fi * 2.0)),
+              rG * m.swell, g);
+      float2 q = u - c;
+      float around = atan2(q.y, q.x);
+      wobble += m.boil * 0.12 * sin(5.0 * around + bc * (6.0 + fi))
+        + m.tremble * 0.06 * sin(3.0 * around + bc * 70.0 + fi * 1.3);
+    } else {
+      c = mix(dropCentre(i, t), anchor, g);
+      r = mix(dropSize(i), rG, g);
+    }
+    r *= wobble;
     float2 axes = float2(mix(r, halfLength, s), mix(r, lineThickness, s));
     float di = stretchedDistance(u - c, axes);
     d = i == 0 ? di : smoothUnion(d, di, k);
@@ -207,33 +263,45 @@ inline float3 dropsColour(device const float *p, int n) {
   return mix(colour, speaker, 0.7 * carried);
 }
 
-/// The whole orb at `position` (points from the canvas's top left), premultiplied.
-inline half4 shade(float2 position, float2 size, device const float *p, int n) {
-  float extent = max(param(p, n, OrbParam::extent), 1.0);
-  float unit = 0.5 * min(size.x, size.y) / extent;
-  float2 u = (position - 0.5 * size) / unit;
-  float pixel = 1.0 / unit;
-
+/// The orb's light at `u` (orb radii from its centre), before it becomes a colour. Moving, the
+/// particles' distance `dP` is melted into the drops'. `nearDrops` false skips the drops and
+/// the wave, for the parts of a large canvas they can't reach.
+template <bool Moving>
+inline float3 orbLight(float2 u, float pixel, device const float *p, int n, Motion m, float dP,
+                       bool nearDrops) {
   float open = param(p, n, OrbParam::open);
   float gather = param(p, n, OrbParam::gather);
   float working = param(p, n, OrbParam::working);
-  float attention = param(p, n, OrbParam::attention);
 
   // The drops: soft blurred blobs of light.
-  float dG = dropsDistance(u, p, n);
+  float dD = nearDrops ? dropsDistance<Moving>(u, p, n, m) : 1e5;
+  // Particles near a drop melt into it through a liquid neck, and into each other.
+  float dG = Moving ? smoothUnion(dD, dP, 0.3) : dD;
   // Stretched into the line it is crisp again, as the wave's strands are.
   float crisp = smoothstep(0.0, 0.5, param(p, n, OrbParam::stretch));
+  float3 colour = dropsColour(p, n);
   float3 drops = float3(mix(softDrop(dG), emission(dG, pixel), crisp));
-  drops *= dropsColour(p, n);
+  drops *= colour;
   // Resting drops are dim; gathering concentrates the light into one bright drop (brighter
   // still when thinking), and the line it stretches into keeps that light.
   drops *= 0.88 * (1.0 + 0.7 * gather) * (1.0 + 0.3 * working);
+  if (Moving) {
+    // Where the particles' light is nearer than the drops' it takes their own brightness,
+    // blended over a wide band so the neck between them shows no edge.
+    float own = smoothstep(-0.2, 0.2, dD - dP);
+    drops *= mix(1.0, param(p, n, OrbParam::particleGain), own);
+  }
 
   // The wave takes over once the line starts to open (until then the two are the same line).
   float blend = smoothstep(0.0, 0.18, open);
   float3 light = drops;
   if (blend > 0.0) {
-    light = mix(drops, waveLight(u, pixel, p, n), blend);
+    float3 wave = nearDrops ? waveLight(u, pixel, p, n) : float3(0.0);
+    light = mix(drops, wave, blend);
+    // Particles leaving or reaching a voice's wave still show, in the drops' light.
+    if (Moving) {
+      light += blend * softDrop(dP) * colour * 0.88;
+    }
   }
 
   // The highlight running along the line, and the light it gathers at the end.
@@ -247,23 +315,101 @@ inline half4 shade(float2 position, float2 size, device const float *p, int n) {
   }
 
   // Overall brightness: dim when paused, a slow breath for attention, bright when thinking.
+  float attention = param(p, n, OrbParam::attention);
   float pulse = param(p, n, OrbParam::pulse);
   float brightness = 1.0 - 0.25 * param(p, n, OrbParam::dim);
   brightness *= 1.0 - attention * 0.35 * (1.0 - pulse);
-  light *= brightness;
+  return light * brightness;
+}
 
-  // Light to premultiplied colour: a soft shoulder, alpha from the brightest channel.
+/// Light to premultiplied colour: a soft shoulder, alpha from the brightest channel, over the
+/// faint dark halo. `window` fades it all out.
+inline half4 toColour(float3 light, device const float *p, int n, float window) {
   float3 colour = 1.0 - exp(-1.8 * light);
   float alpha = max(colour.r, max(colour.g, colour.b));
   // A faint dark halo hugging the light, under it: invisible on dark backgrounds, an outline
   // on light ones. It follows the glow (not the shapes' distance), so it never outlasts it.
   float glow = dot(light, float3(0.3, 0.5, 0.2));
-  float halo = param(p, n, OrbParam::halo) * min(glow * 3.0, 1.0);
+  // Nothing at all where the glow is all but gone: the halo stays near the light instead of
+  // tinting (and catching clicks on) the whole canvas.
+  float halo = param(p, n, OrbParam::halo) * min(glow * 3.0, 1.0) * smoothstep(0.004, 0.02, glow);
   alpha = alpha + (1.0 - alpha) * halo;
+  return half4(half3(colour * window), half(alpha * window));
+}
 
+/// The resting orb at `position` (points from the canvas's top left), premultiplied.
+inline half4 shade(float2 position, float2 size, device const float *p, int n) {
+  float extent = max(param(p, n, OrbParam::extent), 1.0);
+  float unit = 0.5 * min(size.x, size.y) / extent;
+  float2 u = (position - 0.5 * size) / unit;
+  float pixel = 1.0 / unit;
+  Motion still = Motion{0.0, 0.0, 1.0, 1.0, 0.0, 0.0};
+  float3 light = orbLight<false>(u, pixel, p, n, still, 1e5, true);
   // Fade everything out before the canvas edge, so nothing is ever clipped.
   float window = 1.0 - smoothstep(extent * 0.84, extent * 0.99, length(u));
-  return half4(half3(colour * window), half(alpha * window));
+  return toColour(light, p, n, window);
+}
+
+/// The orb while the card opens or closes, on a canvas that may be much larger than the orb
+/// (it covers the card), with the particles in `lights` (x, y, radius triples in orb radii
+/// from the orb's centre). The same as `shade` when nothing moves and `reach` is 0.
+inline half4 shadeInMotion(float2 position, device const float *p, int n,
+                           device const float *lights, int count) {
+  float unit = max(param(p, n, OrbParam::unit), 1.0);
+  float2 centre = float2(param(p, n, OrbParam::centreX), param(p, n, OrbParam::centreY));
+  float2 u = (position - centre) / unit;
+  float pixel = 1.0 / unit;
+  Motion m = Motion{
+    param(p, n, OrbParam::boil), param(p, n, OrbParam::boilClock),
+    param(p, n, OrbParam::shrink), param(p, n, OrbParam::swell),
+    param(p, n, OrbParam::tremble), param(p, n, OrbParam::burst)};
+  float reach = param(p, n, OrbParam::reach);
+  float distance = length(u);
+
+  // The particles, merged into one liquid. A light too far from this pixel to change the
+  // union is skipped before its square root.
+  float dP = 1e5;
+  for (int j = 0; j + 2 < count; j += 3) {
+    float2 q = u - float2(lights[j], lights[j + 1]);
+    float r = lights[j + 2];
+    float limit = r + 0.5;
+    if (dot(q, q) > limit * limit) {
+      continue;
+    }
+    float di = length(q) - r;
+    if (di < dP + 0.3) {
+      dP = smoothUnion(dP, di, 0.3);
+    }
+  }
+
+  // The drops and the wave only reach so far from the orb, thrown out or not.
+  bool nearDrops = distance < 2.2 + 1.2 * m.burst;
+  float3 light = orbLight<true>(u, pixel, p, n, m, dP, nearDrops);
+
+  // A burst's ring of sparks: the nearest of eighteen soft points.
+  float sparkAlpha = param(p, n, OrbParam::sparkAlpha);
+  if (sparkAlpha > 0.0) {
+    float sector = 2.0 * M_PI_F / 18.0;
+    float k = round((atan2(u.y, u.x) - 0.2) / sector);
+    float a = k * sector + 0.2;
+    float2 spark = param(p, n, OrbParam::sparkRadius) * float2(cos(a), sin(a));
+    float size = 0.07 * (0.4 + 0.6 * sparkAlpha);
+    float2 q = (u - spark) / size;
+    light += sparkAlpha * exp(-dot(q, q)) * float3(0.72, 0.88, 1.0);
+  }
+  light *= param(p, n, OrbParam::gain);
+
+  // At the notch the light fades out before the menu bar.
+  float edge = param(p, n, OrbParam::edge);
+  light *= mix(1.0, smoothstep(edge - 0.1, edge + 0.15, u.y), reach);
+
+  // At reach 0 this is the resting canvas: the same fade toward its edge and the same circle
+  // it is clipped to, so the orb looks the same the frame before and the frame after.
+  float extent = mix(param(p, n, OrbParam::restExtent), 1e3, reach);
+  float window = 1.0 - smoothstep(extent * 0.84, extent * 0.99, distance);
+  float clip = mix(param(p, n, OrbParam::restClip), 1e3, reach);
+  window *= clamp((clip - distance) / pixel + 0.5, 0.0, 1.0);
+  return toColour(light, p, n, window);
 }
 
 }  // namespace orb
@@ -271,4 +417,9 @@ inline half4 shade(float2 position, float2 size, device const float *p, int n) {
 [[ stitchable ]] half4 akkadOrb(float2 position, half4 color, float2 size,
                                 device const float *params, int count) {
   return orb::shade(position, size, params, count);
+}
+
+[[ stitchable ]] half4 akkadOrbInMotion(float2 position, half4 color, device const float *params,
+                                        int count, device const float *lights, int lightCount) {
+  return orb::shadeInMotion(position, params, count, lights, lightCount);
 }

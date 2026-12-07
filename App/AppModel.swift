@@ -111,9 +111,9 @@ final class AppModel {
   private(set) var islandLayout: IslandLayout = .collapsed
   /// Someone is speaking on the running session (`SpeechGate`): the card is open.
   private(set) var isVoiceActive = false
-  /// The orb's drops are merged into one bubble: the card is about to grow out of it, or has
-  /// just shrunk into it.
-  private(set) var isIslandGathering = false
+  /// The card opening out of the orb or closing back into it, while it runs (design "Island
+  /// open/close animations"). `islandLayout` changes on the click; this plays the motion.
+  private(set) var islandTransition: IslandTransition?
   /// The user is dragging the island.
   private(set) var isDraggingIsland = false
   /// The island's window is on screen (from launch on).
@@ -165,8 +165,8 @@ final class AppModel {
   @ObservationIgnored private var voiceEndsAt: Double?
   /// Collapses the island after a quiet spell (see `armIslandCollapse`).
   @ObservationIgnored private var islandCollapseTask: Task<Void, Never>?
-  /// The merge-and-bloom around opening or closing the card from the orb.
-  @ObservationIgnored private var islandChoreography: Task<Void, Never>?
+  /// Ends `islandTransition` when its clock does.
+  @ObservationIgnored private var islandTransitionEnd: Task<Void, Never>?
   /// Clears the "Nothing to answer yet" notice.
   @ObservationIgnored private var noticeClearTask: Task<Void, Never>?
   /// The pointer is over the island or its bubbles: it stays as it is.
@@ -497,6 +497,7 @@ final class AppModel {
     guard isRunning, !isTypingSayIt, let islandController else { return }
     isTypingSayIt = true
     islandCollapseTask?.cancel()
+    if islandLayout == .collapsed { moveIsland(opening: true) }
     islandLayout = .typing
     islandController.beginTyping()
   }
@@ -648,21 +649,8 @@ final class AppModel {
 
   var isSayItCardShown: Bool { showsSayItCard && state.sayIt != nil }
 
-  /// The island's size in its layout, bubbles not included. The window follows it.
-  var islandSize: CGSize {
-    IslandMetrics.size(
-      layout: islandLayout, hasTerms: !visibleTerms.isEmpty, hasCard: isSayItCardShown)
-  }
-
-  /// The island plus the room under it for suggestion bubbles and a notice: what the window
-  /// has to hold. Width is `IslandMetrics.width` in every layout but Collapsed.
-  var islandWindowSize: CGSize {
-    let island = islandSize
-    guard islandLayout != .collapsed else { return island }
-    let below = IslandMetrics.bubbleZoneHeight(
-      count: shownSuggestionCount, hasNotice: state.assistantNotice != nil)
-    return CGSize(width: island.width, height: island.height + below)
-  }
+  /// Only the orb shows: the card is closed and not on its way in or out.
+  var isIslandResting: Bool { islandLayout == .collapsed && islandTransition == nil }
 
   /// Something is happening that the user is part of, so the island stays open: someone
   /// speaking, an error to read, the say-it field or dictation, a request in flight, a drag.
@@ -710,10 +698,13 @@ final class AppModel {
   }
 
   /// A click on the island: Collapsed opens to Live, Live to Expanded, Expanded back to Live.
+  /// While the card opens, a click on it waits for it to finish: a layout spring would race the
+  /// opening's own clock.
   func islandTapped() {
+    if islandLayout != .collapsed, islandTransition != nil { return }
     switch islandLayout {
     case .collapsed:
-      openIslandFromBubble()
+      openIsland()
     case .live:
       islandCollapseTask?.cancel()
       islandLayout = .expanded
@@ -725,12 +716,12 @@ final class AppModel {
   }
 
   /// A click on the orb: it opens the card from the orb alone, and closes it (Live or Expanded)
-  /// back to the orb, so the card can always be put away with one click.
+  /// back to the orb, so the card can always be put away with one click. Mid-way, it turns the
+  /// motion around from where it is.
   func islandOrbTapped() {
-    guard !isIslandGathering else { return }
     switch islandLayout {
     case .collapsed:
-      openIslandFromBubble()
+      openIsland()
     case .live, .expanded:
       closeIsland()
     case .typing:
@@ -738,47 +729,72 @@ final class AppModel {
     }
   }
 
-  /// How long the drops take to merge before the card moves, and how long after it moves
-  /// they stay merged (the card's spring, almost) before they bloom again.
-  static let islandMergeDelay = Duration.milliseconds(260)
-  static let islandBloomDelay = Duration.milliseconds(420)
-
-  /// The drops merge into one bubble, the card grows out of it, and the drops come back.
-  private func openIslandFromBubble() {
-    islandChoreography?.cancel()
-    isIslandGathering = true
-    islandChoreography = Task { [weak self] in
-      try? await Task.sleep(for: Self.islandMergeDelay)
-      guard !Task.isCancelled, let self else { return }
-      self.islandLayout = .live
-      self.armIslandCollapse()
-      try? await Task.sleep(for: Self.islandBloomDelay)
-      guard !Task.isCancelled else { return }
-      self.isIslandGathering = false
-    }
+  /// The card opens out of the orb, from the click on. `automatic`: something arrived to show
+  /// (speech, text, a card), not a click.
+  private func openIsland(automatic: Bool = false) {
+    guard islandLayout == .collapsed else { return }
+    moveIsland(opening: true, automatic: automatic)
+    islandLayout = .live
+    armIslandCollapse()
   }
 
-  /// The same, backwards: the drops merge, the card shrinks into the bubble, the drops return.
-  private func closeIsland() {
+  /// The card closes back into the orb. What was on it stays until it has gone.
+  /// `automatic`: the quiet spell ended, not a click.
+  private func closeIsland(automatic: Bool = false) {
     guard islandLayout != .collapsed else { return }
     islandCollapseTask?.cancel()
-    islandChoreography?.cancel()
-    isIslandGathering = true
-    islandChoreography = Task { [weak self] in
-      try? await Task.sleep(for: Self.islandMergeDelay)
+    moveIsland(opening: false, automatic: automatic)
+    islandLayout = .collapsed
+  }
+
+  /// Whether opens and closes nobody clicked for (speech, new text, the quiet spell) play the
+  /// quick variant: the same choreography, from this one place, faster (the founder's choice,
+  /// so the card keeps up with the conversation).
+  static let automaticIslandMotionIsQuick = true
+
+  /// Every open and close of the card starts here, clicked or automatic: the card's motion
+  /// toward open or closed, or the one running turned around from the frame it shows now, so
+  /// nothing jumps.
+  private func moveIsland(opening: Bool, automatic: Bool = false) {
+    let now = Date().timeIntervalSinceReferenceDate
+    if var transition = islandTransition, !transition.isFinished(at: now) {
+      if transition.endsOpen != opening { transition.reverse(at: now) }
+      islandTransition = transition
+    } else {
+      let style = IslandTransition.Style(
+        settings.islandAnimation, animates: settings.islandAnimates,
+        reduceMotion: NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
+      islandTransition = IslandTransition(
+        style: style, opening: opening, at: now,
+        quick: automatic && Self.automaticIslandMotionIsQuick,
+        durationScale: settings.islandAnimationSpeed.durationScale)
+    }
+    scheduleIslandTransitionEnd()
+  }
+
+  /// Ends the transition when its clock says it is over, not on a fixed wait: a turn mid-way
+  /// moves the end.
+  private func scheduleIslandTransitionEnd() {
+    islandTransitionEnd?.cancel()
+    guard let transition = islandTransition else { return }
+    let wait = transition.endTime - Date().timeIntervalSinceReferenceDate
+    islandTransitionEnd = Task { [weak self] in
+      if wait > 0 { try? await Task.sleep(for: .seconds(wait)) }
       guard !Task.isCancelled, let self else { return }
-      self.collapseIslandNow()
-      try? await Task.sleep(for: Self.islandBloomDelay)
-      guard !Task.isCancelled else { return }
-      self.isIslandGathering = false
+      self.islandTransitionEnded()
     }
   }
 
-  /// Something new to show while the drops were merging: the card stays as it is.
-  private func endIslandChoreography() {
-    islandChoreography?.cancel()
-    islandChoreography = nil
-    isIslandGathering = false
+  private func islandTransitionEnded() {
+    guard let transition = islandTransition else { return }
+    islandTransition = nil
+    islandTransitionEnd = nil
+    guard !transition.endsOpen else { return }
+    // The card has gone into the orb: what was on it goes with it.
+    showsSayItCard = false
+    areSuggestionsDismissed = true
+    state.clearNotice()
+    islandController?.islandDidRest()
   }
 
   /// A click in Expanded. The island never takes keyboard focus outside Typing (the call app
@@ -810,10 +826,10 @@ final class AppModel {
     islandReveal()
   }
 
-  /// Something to show arrived (a card, suggestions, an error): open and start the timer.
+  /// Something to show arrived (a card, suggestions, an error): open (a closing card turns
+  /// back from where it is) and start the timer.
   func islandReveal() {
-    endIslandChoreography()
-    if islandLayout == .collapsed { islandLayout = .live }
+    openIsland(automatic: true)
     armIslandCollapse()
   }
 
@@ -847,16 +863,7 @@ final class AppModel {
   /// timer when they end, so this never has to wait by itself.
   private func collapseIslandIfQuiet() {
     guard islandLayout == .live, !isIslandHovered, !isIslandHeld else { return }
-    closeIsland()
-  }
-
-  private func collapseIslandNow() {
-    islandCollapseTask?.cancel()
-    islandLayout = .collapsed
-    // What was on the island goes with it.
-    showsSayItCard = false
-    areSuggestionsDismissed = true
-    state.clearNotice()
+    closeIsland(automatic: true)
   }
 
   private func scheduleNoticeClear() {
@@ -944,11 +951,6 @@ final class AppModel {
     islandController?.show()
     isIslandVisible = true
     if isVoiceActive { islandReveal() }
-  }
-
-  /// The island's size changed (`islandWindowSize`): its window follows.
-  func islandWindowSizeChanged() {
-    islandController?.layoutDidChange(islandWindowSize)
   }
 
   /// The orb or the card is being dragged. The island keeps its shape meanwhile.

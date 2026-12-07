@@ -65,23 +65,19 @@ struct OrbMotionTests {
     }
   }
 
-  @Test func holdingTheDropsGatheredMergesThemInAQuarterSecondAndReleaseBloomsThem() {
+  @Test func aTransitionDrawsAtFullRateAndBoostsTheTurnWithoutAJump() {
     var motion = OrbMotion(phase: .listeningThem)
-    motion.holdsGathered = true
-    let merging = run(&motion, .listeningThem, seconds: 0.3)
-    #expect(merging.first!.gather < 0.5)
-    #expect(merging.last!.gather == 1)
-    // One drop, not a line: nothing stretched, nothing open.
-    #expect(merging.allSatisfy { $0.stretch == 0 && $0.open == 0 })
-    // Smooth: no frame jumps.
-    for (before, after) in zip(merging, merging.dropFirst()) {
-      #expect(abs(after.gather - before.gather) < 0.15)
-    }
-    #expect(motion.needsFullFrameRate == false)
-    motion.holdsGathered = false
+    run(&motion, .listeningThem, seconds: 0.5)
+    #expect(!motion.needsFullFrameRate)
+    motion.isInTransition = true
     #expect(motion.needsFullFrameRate)
-    let blooming = run(&motion, .listeningThem, seconds: 0.3)
-    #expect(blooming.last!.gather == 0)
+    let before = motion.morph.drift
+    motion.driftBoost = 1
+    run(&motion, .listeningThem, seconds: frame)
+    // Twice the turn's rate for one frame: a faster turn, not a jump.
+    #expect(abs(motion.morph.drift - before - 2 * OrbMotion.driftRate * frame) < 1e-9)
+    motion.isInTransition = false
+    motion.driftBoost = 0
     #expect(!motion.needsFullFrameRate)
   }
 

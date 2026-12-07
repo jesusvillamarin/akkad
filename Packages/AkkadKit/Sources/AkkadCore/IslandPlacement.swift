@@ -67,6 +67,12 @@ public enum IslandPlacement {
   public static let orbLightScale: CGFloat = 1.4
   /// Between the menu bar and the docked island on a display without a notch.
   public static let menuBarGap: CGFloat = 8
+  /// The room the island's window keeps beyond the orb, on the side away from the card, so the
+  /// light that reaches past the orb while the card opens or closes (a burst, its sparks) fades
+  /// out inside the window instead of being cut at its edge. The same in every pose, so the
+  /// orb's place in the window never changes; at the notch that room is over the menu bar, and
+  /// the light fades before it.
+  public static let lightRoom: CGFloat = 60
   /// How far from the notch spot a dropped orb still snaps back to it: sideways either way,
   /// and downward. Anywhere above it (the menu bar, the notch) snaps too.
   public static let snapReach = CGSize(width: 110, height: 70)
@@ -135,16 +141,17 @@ public enum IslandPlacement {
   /// The window holding an island of `size` whose card sits `shift` sideways from the orb. It
   /// is pinned to the orb: centred on it horizontally (wide enough on both sides for a shifted
   /// card) and with its top (growing down) or bottom (growing up) edge `orbInset` from the
-  /// orb's centre. Resizing it therefore never moves the orb. An island taller than the room
-  /// is cut off at the far end rather than moved.
+  /// orb's centre, plus `behind` of room past that edge. Resizing it therefore never moves the
+  /// orb. An island taller than the room is cut off at the far end rather than moved.
   public static func windowFrame(
-    size: CGSize, orb: CGPoint, growsUpward: Bool, shift: CGFloat
+    size: CGSize, orb: CGPoint, growsUpward: Bool, shift: CGFloat, behind: CGFloat = 0
   ) -> CGRect {
     let width = size.width + 2 * abs(shift)
+    let height = size.height + behind
     return CGRect(
       x: orb.x - width / 2,
-      y: growsUpward ? orb.y - orbInset : orb.y + orbInset - size.height,
-      width: width, height: size.height)
+      y: growsUpward ? orb.y - orbInset - behind : orb.y + orbInset + behind - height,
+      width: width, height: height)
   }
 
   // MARK: Helpers

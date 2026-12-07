@@ -28,15 +28,18 @@ struct OrbView: View {
   var diameter: CGFloat = IslandMetrics.orbDiameter
   /// Whether the orb's circle takes clicks by itself, having nothing behind it that does.
   var takesClicks = true
-  /// The drops are held merged into one bubble: the card is opening out of it or closing into it.
-  var gathered = false
+  /// Shares the orb's motion with the island's open/close light (`IslandMotionLayer`).
+  var shared: OrbAnimatorBox?
+  /// The card is opening or closing: the transition's light draws the orb meanwhile (from the
+  /// same motion), so this canvas only keeps the motion going, unseen.
+  var isInTransition = false
 
   /// The drawn square's side over `diameter`. The wave's tips reach just past the orb's circle
   /// and their glow further: less room than this dims them.
   static let canvasScale = IslandPlacement.orbLightScale
   /// How far inside the drawn square, over `diameter`, the resting orb is clipped: past the
   /// drops and their glow.
-  private static let restingClip: CGFloat = 0.07
+  static let restingClip: CGFloat = 0.07
 
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -50,7 +53,9 @@ struct OrbView: View {
             OrbCanvas(morph: OrbMotion.still(phase).morph, side: side)
           } else {
             OrbAnimatedCanvas(
-              phase: phase, remote: remote, mic: mic, gathered: gathered, side: side)
+              phase: phase, remote: remote, mic: mic, isInTransition: isInTransition,
+              shared: shared, side: side)
+              .opacity(isInTransition ? 0 : 1)
           }
         }
         .frame(width: side, height: side)
@@ -72,7 +77,7 @@ struct OrbView: View {
 /// Holds the orb's motion between frames. Deliberately not observed: the timeline reads it
 /// every tick, and `onChange(of:)` advances it, so a frame never invalidates the view.
 @MainActor
-private final class OrbAnimator {
+final class OrbAnimator {
   var motion: OrbMotion
   private var lastDate: Date?
 
@@ -95,29 +100,42 @@ private struct OrbAnimatedCanvas: View {
   let phase: OrbPhase
   let remote: LaneLevels
   let mic: LaneLevels
-  let gathered: Bool
+  let isInTransition: Bool
   let side: CGFloat
+  let shared: OrbAnimatorBox?
 
-  @State private var animator: OrbAnimator
+  @State private var own: OrbAnimator
   @State private var needsFullFrameRate = false
 
-  init(phase: OrbPhase, remote: LaneLevels, mic: LaneLevels, gathered: Bool, side: CGFloat) {
+  init(
+    phase: OrbPhase, remote: LaneLevels, mic: LaneLevels, isInTransition: Bool,
+    shared: OrbAnimatorBox?, side: CGFloat
+  ) {
     self.phase = phase
     self.remote = remote
     self.mic = mic
-    self.gathered = gathered
+    self.isInTransition = isInTransition
+    self.shared = shared
     self.side = side
-    _animator = State(initialValue: OrbAnimator(phase: phase))
+    _own = State(initialValue: OrbAnimator(phase: phase))
+    if let shared, shared.animator == nil { shared.animator = OrbAnimator(phase: phase) }
   }
+
+  /// The shared motion, or this canvas's own.
+  private var animator: OrbAnimator { shared?.animator ?? own }
 
   var body: some View {
     // The drops never stop: with no session the orb floats, at a slower frame rate.
     let restingInterval = phase == .paused ? 1.0 / 20 : 1.0 / 30
-    TimelineView(.animation(minimumInterval: needsFullFrameRate ? 1.0 / 60 : restingInterval)) {
+    // In a transition it keeps step with the island's clock (`IslandFrameRate`).
+    let fullInterval = isInTransition ? IslandFrameRate.transitionInterval : 1.0 / 60
+    TimelineView(.animation(minimumInterval: needsFullFrameRate ? fullInterval : restingInterval)) {
       context in
       OrbCanvas(morph: animator.motion.morph, side: side)
         .onChange(of: context.date) { _, date in
-          animator.motion.holdsGathered = gathered
+          let animator = animator
+          animator.motion.isInTransition = isInTransition
+          if !isInTransition { animator.motion.driftBoost = 0 }
           animator.advance(to: date, phase: phase, remote: remote, mic: mic)
           let motion = animator.motion
           if needsFullFrameRate != motion.needsFullFrameRate {
@@ -127,7 +145,7 @@ private struct OrbAnimatedCanvas: View {
     }
     // A new phase fades in: draw it smoothly from its first frame.
     .onChange(of: phase) { needsFullFrameRate = true }
-    .onChange(of: gathered) { needsFullFrameRate = true }
+    .onChange(of: isInTransition) { needsFullFrameRate = true }
   }
 }
 

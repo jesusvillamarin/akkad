@@ -164,6 +164,22 @@ import Testing
     #expect(down == CGRect(x: 300 - inset, y: 500 - inset, width: 2 * inset, height: 2 * inset))
   }
 
+  /// Room behind the orb is added past the edge the island hangs from: the orb and the card
+  /// stay where they were.
+  @Test func roomBehindTheOrbLeavesTheIslandInPlace() {
+    let orb = CGPoint(x: 300, y: 500)
+    let size = CGSize(width: 560, height: 400)
+    for upward in [false, true] {
+      let plain = IslandPlacement.windowFrame(
+        size: size, orb: orb, growsUpward: upward, shift: 0)
+      let roomy = IslandPlacement.windowFrame(
+        size: size, orb: orb, growsUpward: upward, shift: 0, behind: 60)
+      #expect(roomy.height == plain.height + 60)
+      #expect(roomy.contains(plain))
+      #expect(upward ? roomy.maxY == plain.maxY : roomy.minY == plain.minY)
+    }
+  }
+
   @Test func growsDownwardWhileTheTallestIslandFitsBelow() {
     // 480 pt fit below a high orb, and below a middle one with more room above.
     for y in [800.0, 460.0] {

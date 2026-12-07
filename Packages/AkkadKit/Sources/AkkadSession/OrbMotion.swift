@@ -83,8 +83,6 @@ public struct OrbMotion: Sendable {
   public static let holdSeconds = SpeechGate.holdSeconds
   public static let entrySeconds = 0.5
   public static let exitSeconds = 1.0
-  /// How long the drops take to merge into the bubble, or to bloom out of it.
-  public static let bubbleSeconds = 0.25
   /// How long a phase's colour and weight take to fade in or out.
   public static let fadeSeconds = 0.4
   /// How long the wave's colours take to cross from one speaker to the other.
@@ -99,9 +97,12 @@ public struct OrbMotion: Sendable {
   static let voiceSeconds = 0.08
 
   public var isSpeaking: Bool { gate.isSpeaking }
-  /// Set while the island opens or closes its card from the orb: the drops merge into one
-  /// bubble (the card grows out of it, or shrinks into it) and bloom again when released.
-  public var holdsGathered = false
+  /// Set while the island opens or closes its card (`IslandTransition`): the orb is drawn at
+  /// full frame rate.
+  public var isInTransition = false
+  /// While the island opens or closes, the drops turn faster by this share
+  /// (`IslandTransitionFrame.driftBoost`). Added to the turn's rate, so it never jumps.
+  public var driftBoost = 0.0
   public private(set) var speaker = Speaker.them
   private(set) var entry = 0.0
   private(set) var exit = 0.0
@@ -115,7 +116,6 @@ public struct OrbMotion: Sendable {
   private var working = 0.0
   private var attention = 0.0
   private var paused = 0.0
-  private var bubble = 0.0
   private var drift = 0.0
   private var wave = 0.0
   private var thinking = 0.0
@@ -146,7 +146,7 @@ public struct OrbMotion: Sendable {
   /// A morph, a fade or a wave is on screen: draw at the display's rate (else ~30 fps).
   public var needsFullFrameRate: Bool {
     entry > 0 || exit > 0 || isSpeaking || isFading || working > 0
-      || bubble != (holdsGathered ? 1 : 0)
+      || isInTransition
   }
 
   /// Moves on by `seconds` (clamped to `maximumStep`) with the session's latest values.
@@ -166,7 +166,6 @@ public struct OrbMotion: Sendable {
     attention = Self.approach(attention, targets.attention, by: fade)
     paused = Self.approach(paused, targets.paused, by: fade)
     tint = Self.approach(tint, speaker == .me ? 1 : 0, by: step / Self.tintSeconds)
-    bubble = Self.approach(bubble, holdsGathered ? 1 : 0, by: step / Self.bubbleSeconds)
     isFading =
       working != targets.working || attention != targets.attention
       || paused != targets.paused || tint != (speaker == .me ? 1 : 0)
@@ -183,7 +182,7 @@ public struct OrbMotion: Sendable {
 
     // Rates: the drops drift, paused or not, a little slower when calling for attention; the
     // wave runs faster with the voice. Thinking restarts its loop each time it begins.
-    drift += step * Self.driftRate * (1 - 0.3 * attention)
+    drift += step * Self.driftRate * (1 - 0.3 * attention) * (1 + driftBoost)
     wave += step * (1 + 2 * voice.level)
     thinking = working > 0 ? thinking + step : 0
     breath += step
@@ -209,7 +208,7 @@ public struct OrbMotion: Sendable {
       morph.stretch = Self.smooth(0.28, 0.66, entry)
       morph.open = Self.smooth(0.62, 1, entry)
     }
-    morph.gather = max(gather, Self.thinkingGather(thinking) * working, Self.smooth(0, 1, bubble))
+    morph.gather = max(gather, Self.thinkingGather(thinking) * working)
     morph.level = voice.level
     morph.low = voice.low
     morph.mid = voice.mid

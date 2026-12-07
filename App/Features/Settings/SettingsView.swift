@@ -3,8 +3,8 @@ import AkkadCore
 import AppKit
 import SwiftUI
 
-/// API keys (Keychain only), the Claude model and effort, the mic lane and the debug latency
-/// log.
+/// API keys (Keychain only), the Claude model and effort, how the island opens, the mic lane
+/// and the debug latency log.
 struct SettingsView: View {
   private static let sessionFooter =
     "Your microphone gives suggestions the context of what you said; use headphones. "
@@ -38,6 +38,8 @@ struct SettingsView: View {
       }
 
       AssistantSection(model: model)
+
+      IslandSection(model: model)
 
       Section {
         Toggle("Also transcribe my microphone", isOn: $model.settings.micLaneEnabled)
@@ -136,6 +138,75 @@ private struct AssistantSection: View {
       effort != model.settings.effort
     else { return }
     model.settings.effort = effort
+  }
+}
+
+/// How the island's card opens out of the orb and closes back into it.
+private struct IslandSection: View {
+  @Bindable var model: AppModel
+
+  var body: some View {
+    Section {
+      Toggle("Animate open and close", isOn: $model.settings.islandAnimates)
+      if model.settings.islandAnimates {
+        VStack(alignment: .leading, spacing: 4) {
+          Picker("Style", selection: $model.settings.islandAnimation) {
+            ForEach(IslandAnimation.allCases, id: \.self) { animation in
+              Text(animation.label).tag(animation)
+            }
+          }
+          .pickerStyle(.menu)
+          Text(model.settings.islandAnimation.summary)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        Picker("Speed", selection: $model.settings.islandAnimationSpeed) {
+          ForEach(IslandAnimationSpeed.allCases, id: \.self) { speed in
+            Text(speed.label).tag(speed)
+          }
+        }
+        .pickerStyle(.segmented)
+        IslandAnimationPreview(
+          animation: model.settings.islandAnimation, speed: model.settings.islandAnimationSpeed
+        )
+        .frame(maxWidth: .infinity)
+      }
+    } header: {
+      Text("Island")
+    } footer: {
+      Text("Turned off, or with Reduce Motion on, the card fades in and out instead.")
+        .foregroundStyle(.secondary)
+    }
+  }
+}
+
+extension IslandAnimationSpeed {
+  fileprivate var label: String {
+    switch self {
+    case .slow: "Slow"
+    case .normal: "Normal"
+    case .fast: "Fast"
+    }
+  }
+}
+
+extension IslandAnimation {
+  fileprivate var label: String {
+    switch self {
+    case .drop: "Drop"
+    case .capsule: "Capsule"
+    case .bridge: "Liquid bridge"
+    case .particles: "Particles"
+    }
+  }
+
+  fileprivate var summary: String {
+    switch self {
+    case .drop: "The card grows out of the orb, and the orb swallows it back."
+    case .capsule: "The orb widens into a capsule, then drops down into the card."
+    case .bridge: "A drop drips from the orb on a liquid thread and spreads into the card."
+    case .particles: "The drops boil and send out particles that build the card."
+    }
   }
 }
 

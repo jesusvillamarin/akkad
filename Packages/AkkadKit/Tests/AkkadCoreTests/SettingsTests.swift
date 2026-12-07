@@ -37,6 +37,57 @@ import Testing
     _ = try decode(makeSettings()) { #expect($0["displayMode"] == nil) }
   }
 
+  @Test func newSettingsOpenTheIslandWithParticles() {
+    #expect(makeSettings().islandAnimation == .particles)
+  }
+
+  @Test(arguments: [nil, "wobble"])
+  func settingsWithoutAKnownIslandAnimationLoadWithTheDefault(saved: String?) throws {
+    var settings = makeSettings()
+    settings.islandAnimation = .capsule
+    let loaded = try decode(settings) { $0["islandAnimation"] = saved }
+    #expect(loaded.islandAnimation == .particles)
+    #expect(loaded.llmModel == settings.llmModel)
+  }
+
+  @Test func theIslandAnimationIsSaved() throws {
+    var settings = makeSettings()
+    settings.islandAnimation = .bridge
+    #expect(try decode(settings) { _ in } == settings)
+  }
+
+  @Test func newSettingsAnimateTheIslandAtNormalSpeed() {
+    #expect(makeSettings().islandAnimates)
+    #expect(makeSettings().islandAnimationSpeed == .normal)
+  }
+
+  @Test(arguments: [nil, "warp"])
+  func settingsWithoutAKnownIslandSpeedOrToggleLoadWithTheDefaults(saved: String?) throws {
+    var settings = makeSettings()
+    settings.islandAnimates = false
+    settings.islandAnimationSpeed = .slow
+    let loaded = try decode(settings) {
+      $0["islandAnimates"] = saved
+      $0["islandAnimationSpeed"] = saved
+    }
+    #expect(loaded.islandAnimates)
+    #expect(loaded.islandAnimationSpeed == .normal)
+    #expect(loaded.islandAnimation == settings.islandAnimation)
+  }
+
+  @Test func theIslandToggleAndSpeedAreSaved() throws {
+    var settings = makeSettings()
+    settings.islandAnimates = false
+    settings.islandAnimationSpeed = .fast
+    #expect(try decode(settings) { _ in } == settings)
+  }
+
+  @Test func speedsScaleTheDurations() {
+    #expect(IslandAnimationSpeed.slow.durationScale == 1.35)
+    #expect(IslandAnimationSpeed.normal.durationScale == 1)
+    #expect(IslandAnimationSpeed.fast.durationScale == 0.7)
+  }
+
   @Test func oldSettingsWithoutEffortDecode() throws {
     var settings = makeSettings()
     settings.effort = .high

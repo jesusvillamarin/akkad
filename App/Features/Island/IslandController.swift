@@ -15,15 +15,16 @@ import SwiftUI
 /// focus from the call app. The one exception is the say-it text field, which takes keyboard
 /// focus while it is open (`beginTyping`/`endTyping`), still without activating Akkad.
 ///
-/// **Sizing and clicks.** The window is only as big as what it shows (`IslandPlacement.
-/// windowFrame`), so it covers as little of the call as possible. It is pinned to the orb, so
-/// resizing it never moves the orb: it takes a bigger size at once and the card's own SwiftUI
-/// spring grows out inside it; when the card shrinks, the window keeps the old room until the
-/// spring has finished, then fits. Clicks on the transparent rest (around the resting orb, the
-/// rounded corners, beside the bubbles, the shrinking room) pass through to the window below
-/// because `ignoresMouseEvents` is never set: AppKit then lets clicks on fully transparent
-/// pixels through. A hit test returning nil would not do that: it only stops the click inside
-/// Akkad, after the window server already gave it to this window.
+/// **Sizing and clicks.** The window always keeps the room of the tallest island, pinned to the
+/// orb (`IslandPlacement.windowFrame`), plus a little room behind a moved orb for the light of
+/// a transition. It is never resized while the card opens, closes or changes layout: a window
+/// resize lands a frame after the island's own layout, and the orb would visibly jump. It moves
+/// or resizes only when the orb moves (a drag, a drop, the screens changing). Clicks on the
+/// transparent rest (around the resting orb, the empty room, the rounded corners, beside the
+/// bubbles) pass through to the window below because `ignoresMouseEvents` is never set:
+/// AppKit then lets clicks on fully transparent pixels through. A hit test returning nil would
+/// not do that: it only stops the click inside Akkad, after the window server already gave it
+/// to this window.
 @MainActor
 final class IslandController: NSObject, NSWindowDelegate {
   /// Where a moved orb is saved: its centre on screen, as `NSStringFromPoint`. Absent while
@@ -31,12 +32,9 @@ final class IslandController: NSObject, NSWindowDelegate {
   private static let orbDefaultsKey = "AkkadIslandOrb"
   /// Frames saved by older builds, no longer used.
   private static let legacyDefaultsKeys = ["NSWindow Frame AkkadPanel", "AkkadOrb"]
-  /// The island's spring (`IslandMetrics.spring`, 0.45 s) plus a margin: how long a shrinking
-  /// island keeps the room it is shrinking out of.
-  private static let shrinkDelay = Duration.milliseconds(550)
   private static let snapSeconds = 0.22
-  private static let restingSize = CGSize(
-    width: IslandMetrics.restingSide, height: IslandMetrics.restingSide)
+  /// The room the window keeps whatever the island shows: the tallest island, bubbles included.
+  private static let room = CGSize(width: IslandMetrics.width, height: IslandMetrics.tallestIsland)
 
   private let panel: NonActivatingPanel
   private weak var model: AppModel?
@@ -45,8 +43,6 @@ final class IslandController: NSObject, NSWindowDelegate {
   private let hanging = IslandHanging()
   /// The app in front when typing began (normally the call), to hand focus back to.
   private var previousApp: NSRunningApplication?
-  /// The size the island needs: the card plus its bubbles, or the resting square.
-  private var size: CGSize
   /// The orb's saved place when the user moved the island; nil at the notch.
   private var movedOrb: CGPoint? {
     didSet { saveOrb() }
@@ -57,20 +53,17 @@ final class IslandController: NSObject, NSWindowDelegate {
   /// A drag in progress: where the pointer and the orb's anchor were when it started, and
   /// where the anchor is now.
   private var drag: (mouse: NSPoint, start: CGPoint, orb: CGPoint)?
-  /// Fits the window to a shrunk island once its spring has finished.
-  private var shrinkTask: Task<Void, Never>?
   /// Lives as long as the controller, which lives as long as the app.
   private var screenObserver: NSObjectProtocol?
 
   init(model: AppModel, defaults: UserDefaults = .standard) {
     self.model = model
     self.defaults = defaults
-    size = model.islandWindowSize
     for key in Self.legacyDefaultsKeys { defaults.removeObject(forKey: key) }
     movedOrb = defaults.string(forKey: Self.orbDefaultsKey).map(NSPointFromString)
 
     let panel = NonActivatingPanel(
-      contentRect: NSRect(origin: .zero, size: size),
+      contentRect: NSRect(origin: .zero, size: Self.room),
       styleMask: [.borderless, .nonactivatingPanel],
       backing: .buffered,
       defer: true)
@@ -110,9 +103,8 @@ final class IslandController: NSObject, NSWindowDelegate {
     if !panel.isVisible {
       // At the notch: of the screen the user is on now.
       notchDisplayID = nil
-      if let model { size = model.islandWindowSize }
       hang(choosingDirection: true)
-      place(animated: false)
+      place()
     }
     panel.orderFrontRegardless()
   }
@@ -123,20 +115,20 @@ final class IslandController: NSObject, NSWindowDelegate {
     guard movedOrb == nil, drag == nil else { return }
     notchDisplayID = nil
     hang(choosingDirection: true)
-    place(animated: false)
+    place()
   }
 
-  /// The island changed shape: the window takes the new size around the orb. Growing is
-  /// immediate (the card springs out inside it); shrinking keeps the old room until the
-  /// spring ends.
-  func layoutDidChange(_ size: CGSize) {
-    guard size != self.size else { return }
-    let wasResting = self.size == Self.restingSize
-    self.size = size
-    // The card is opening: pick the way with room now, while only the orb shows.
-    if wasResting { hang(choosingDirection: true) }
-    place(animated: true)
+  /// The card finished closing: only the orb shows, so the way an open card grows is chosen
+  /// again from where the orb is (a flip now is unseen).
+  func islandDidRest() {
+    guard drag == nil else { return }
+    let wasUpward = hanging.pose.growsUpward
+    hang(choosingDirection: true)
+    if hanging.pose.growsUpward != wasUpward { place() }
   }
+
+  /// Only the orb shows: no card, open or on its way in or out.
+  private var isResting: Bool { model?.isIslandResting ?? true }
 
   // MARK: Placement
 
@@ -175,40 +167,19 @@ final class IslandController: NSObject, NSWindowDelegate {
     if pose != hanging.pose { hanging.pose = pose }
   }
 
-  /// Where the window goes for the current size, or nil without any screen.
+  /// Where the window goes, or nil without any screen.
   private func targetFrame() -> NSRect? {
     guard let (orb, _) = anchor() else { return nil }
+    let pose = hanging.pose
     return IslandPlacement.windowFrame(
-      size: size, orb: orb, growsUpward: hanging.pose.growsUpward,
-      shift: size == Self.restingSize ? 0 : hanging.pose.shift)
+      size: Self.room, orb: orb, growsUpward: pose.growsUpward, shift: pose.shift,
+      behind: IslandPlacement.lightRoom)
   }
 
-  /// Sets the window to the frame the size calls for. Animated means the card is springing to
-  /// its new size: when it shrinks, the window keeps the union of both frames until the spring
-  /// ends, so nothing is cut off mid-way.
-  private func place(animated: Bool) {
-    cancelShrink()
-    if drag != nil {
-      // The size changed under the pointer (new text arrived): resize around the dragged orb.
-      if let target = targetFrame() { panel.setFrame(target, display: true) }
-      return
-    }
-    guard let target = targetFrame() else { return }
-    let current = panel.frame
-    guard animated, panel.isVisible, !target.contains(current), current.intersects(target)
-    else {
-      panel.setFrame(target, display: true)
-      settle()
-      return
-    }
-    panel.setFrame(current.union(target), display: true)
-    shrinkTask = Task { [weak self] in
-      try? await Task.sleep(for: Self.shrinkDelay)
-      guard !Task.isCancelled, let self else { return }
-      self.shrinkTask = nil
-      if let target = self.targetFrame() { self.panel.setFrame(target, display: true) }
-      self.settle()
-    }
+  /// Sets the window to where the island now belongs.
+  private func place() {
+    guard let target = targetFrame(), target != panel.frame else { return }
+    panel.setFrame(target, display: true)
   }
 
   /// The island's place changed (a drop, or a move to the notch): hangs it from there again,
@@ -235,24 +206,11 @@ final class IslandController: NSObject, NSWindowDelegate {
       panel.animator().setFrame(target, display: true)
     } completionHandler: { [weak self] in
       MainActor.assumeIsolated {
-        // The island may have changed size while sliding: fit what it is now.
-        guard let self, self.drag == nil, self.shrinkTask == nil, let target = self.targetFrame()
-        else { return }
-        self.panel.setFrame(target, display: true)
+        // The island may have flipped while sliding: fit what it is now.
+        guard let self, self.drag == nil else { return }
+        self.place()
       }
     }
-  }
-
-  /// Once the island is back to the orb (its shrink finished), the way it grows is chosen
-  /// again from where the orb is. Done while only the orb shows, so a flip is unseen.
-  private func settle() {
-    guard size == Self.restingSize else { return }
-    hang(choosingDirection: true)
-  }
-
-  private func cancelShrink() {
-    shrinkTask?.cancel()
-    shrinkTask = nil
   }
 
   /// The display the notch island is on: the one picked earlier if it is still connected,
@@ -280,8 +238,8 @@ final class IslandController: NSObject, NSWindowDelegate {
   /// island again (on the same display while it is connected). A saved place that is now off
   /// screen is kept, so it comes back with its display; meanwhile the orb shows on another.
   private func screensChanged() {
-    hang(choosingDirection: size == Self.restingSize)
-    place(animated: false)
+    hang(choosingDirection: isResting)
+    place()
   }
 
   private func saveOrb() {
@@ -297,20 +255,16 @@ final class IslandController: NSObject, NSWindowDelegate {
   /// Where the orb is drawn: at its anchor, or at the card's middle when the card slid aside.
   private func shownOrb(anchor: CGPoint) -> CGPoint {
     CGPoint(
-      x: anchor.x + (size == Self.restingSize ? 0 : hanging.pose.shift), y: anchor.y)
+      x: anchor.x + (isResting ? 0 : hanging.pose.shift), y: anchor.y)
   }
 
   /// The orb or the card was pressed and moved past the click threshold: the window follows
   /// the pointer. Positions come from the pointer in screen coordinates, not from the gesture,
   /// which is measured in the window that is moving.
   func beginDrag() {
-    if shrinkTask != nil {
-      cancelShrink()
-      if let target = targetFrame() { panel.setFrame(target, display: true) }
-    }
     guard let (orb, _) = anchor() else { return }
     // A card that opens mid-drag is centred on the orb.
-    if size == Self.restingSize { hanging.pose.shift = 0 }
+    if isResting { hanging.pose.shift = 0 }
     drag = (NSEvent.mouseLocation, orb, orb)
   }
 
@@ -327,7 +281,7 @@ final class IslandController: NSObject, NSWindowDelegate {
       let isDocked = IslandPlacement.snapsToNotch(shown, on: IslandScreen(screen))
       if isDocked != hanging.pose.isDocked { hanging.pose.isDocked = isDocked }
     }
-    if let target = targetFrame() { panel.setFrame(target, display: true) }
+    place()
   }
 
   /// The drop: near the top centre of a screen the island goes back to its notch; anywhere
@@ -414,8 +368,11 @@ private struct IslandWindowRoot: View {
   let hanging: IslandHanging
 
   var body: some View {
+    let pose = hanging.pose
     IslandView(model: model)
-      .environment(\.islandPose, hanging.pose)
+      // The window's room behind the orb is the light's: the island hangs past it.
+      .padding(pose.growsUpward ? .bottom : .top, IslandPlacement.lightRoom)
+      .environment(\.islandPose, pose)
   }
 }
 
