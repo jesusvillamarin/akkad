@@ -1,10 +1,7 @@
 # Architecture
 
-This is a short orientation. The full design, with the reasoning behind each choice, is in
-[docs/design/2026-12-03-akkad-v1-design.md](design/2026-12-03-akkad-v1-design.md); the island UI
-that replaced its panel is in
-[docs/design/2026-12-04-akkad-island-ui-design.md](design/2026-12-04-akkad-island-ui-design.md).
-Significant decisions are recorded in [docs/adr/](adr/).
+This is a short orientation to how the code fits together. Significant decisions, with the
+reasoning behind them, are recorded in [docs/adr/](adr/).
 
 ## Shape
 
