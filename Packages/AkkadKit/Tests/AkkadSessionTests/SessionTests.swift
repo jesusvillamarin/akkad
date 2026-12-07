@@ -81,12 +81,10 @@ private final class FakeCapture: AudioCapture {
       return (counters.starts, counters.stops)
     }
     if promptsUntilStop, attempt == 1 {
-      while counters.withLock({ $0.stops }) == stopsAtStart {
-        try? await Task.sleep(for: .milliseconds(1))
-      }
+      while counters.withLock({ $0.stops }) == stopsAtStart { await napIgnoringCancellation() }
       throw CancellationError()
     }
-    while !isGateOpen.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(1)) }
+    while !isGateOpen.withLock({ $0 }) { await napIgnoringCancellation() }
     if failsToStart { throw FakeError.failed }
     let (stream, continuation) = AsyncStream.makeStream(of: AudioChunk.self)
     continuation.onTermination = { [weak self] _ in
@@ -175,7 +173,7 @@ private final class FakeSTT: SpeechToTextProvider {
       defer { count += 1 }
       return count
     }
-    while !isGateOpen.withLock({ $0 }) { try? await Task.sleep(for: .milliseconds(1)) }
+    while !isGateOpen.withLock({ $0 }) { await napIgnoringCancellation() }
     if failingStarts.contains(attempt) { throw FakeError.failed }
     let (events, continuation) = AsyncStream.makeStream(of: SpeechEvent.self)
     let index = runs.withLock { runs in
@@ -457,6 +455,16 @@ private func eventually(_ condition: () -> Bool) async -> Bool {
 private func settle() async {
   for _ in 0..<20 { await Task.yield() }
   try? await Task.sleep(for: .milliseconds(5))
+}
+
+/// Waits a millisecond even when the calling task is cancelled, for fakes that, like a slow
+/// provider, carry on after the session gave up on them. `try? await Task.sleep` would not do:
+/// in a cancelled task it returns at once, so a wait loop built on it spins on a thread of the
+/// shared pool for good, and with a handful of those (CI machines have three cores) every
+/// other test in the process stalls. The sleep here runs in its own task, which the
+/// cancellation doesn't reach.
+private func napIgnoringCancellation() async {
+  await Task { try? await Task.sleep(for: .milliseconds(1)) }.value
 }
 
 /// Blocks the calling thread (here the main actor) without suspending.
