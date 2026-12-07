@@ -466,7 +466,8 @@ struct IslandSurface: View {
     // Live and Expanded spring into each other. Opening and closing have their own clock, which
     // nothing may race.
     .animation(
-      inputs.transition != nil ? nil : reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
+      inputs.transition != nil
+        ? nil : reduceMotion ? .easeOut(duration: 0.15) : IslandMetrics.spring,
       value: FrameKey(layout: layout, size: cardSize)
     )
     .onChange(of: inputs.layout) { _, layout in

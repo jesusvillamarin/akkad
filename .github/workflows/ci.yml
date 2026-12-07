@@ -25,6 +25,8 @@ jobs:
 
   test:
     runs-on: macos-26
+    # A hang fails the job instead of running for hours.
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Swift toolchain

@@ -69,13 +69,16 @@ enum SettingsIcon {
     case .island:
       // A capsule holding a dot and a dash: the island with the orb and a line.
       p.addRoundedRect(
-        in: CGRect(x: 2, y: 6.25, width: 16, height: 7.5), cornerSize: CGSize(width: 3.75, height: 3.75))
+        in: CGRect(x: 2, y: 6.25, width: 16, height: 7.5),
+        cornerSize: CGSize(width: 3.75, height: 3.75))
       p.addEllipse(in: CGRect(x: 6.4 - 1.35, y: 10 - 1.35, width: 2.7, height: 2.7))
       p.move(to: CGPoint(x: 10.6, y: 10))
       p.addLine(to: CGPoint(x: 13.8, y: 10))
     case .session:
       // Five bars of a level meter.
-      for (x, top, bottom) in [(3.5, 8.5, 11.5), (7, 5.5, 14.5), (10.5, 3, 17), (14, 6.5, 13.5), (17.5, 8.5, 11.5)] {
+      for (x, top, bottom) in [
+        (3.5, 8.5, 11.5), (7, 5.5, 14.5), (10.5, 3, 17), (14, 6.5, 13.5), (17.5, 8.5, 11.5),
+      ] {
         p.move(to: CGPoint(x: x, y: top))
         p.addLine(to: CGPoint(x: x, y: bottom))
       }
@@ -87,7 +90,8 @@ enum SettingsIcon {
       p.addLine(to: CGPoint(x: 10, y: 6.61))
     case .lock:
       p.addRoundedRect(
-        in: CGRect(x: 4.5, y: 9, width: 11, height: 7.5), cornerSize: CGSize(width: 2.5, height: 2.5))
+        in: CGRect(x: 4.5, y: 9, width: 11, height: 7.5),
+        cornerSize: CGSize(width: 2.5, height: 2.5))
       p.move(to: CGPoint(x: 7, y: 9))
       p.addLine(to: CGPoint(x: 7, y: 7))
       Self.arc(&p, center: CGPoint(x: 10, y: 7), radius: 3, from: 180, to: 360)
@@ -170,7 +174,8 @@ struct ObsidianSegmented<Value: Hashable>: View {
       RoundedRectangle(cornerRadius: 7, style: .continuous)
         .fill(Obsidian.bg2)
         .overlay(
-          RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Obsidian.line))
+          RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Obsidian.line)
+        )
         .frame(width: segment, height: 30)
         .offset(x: index * segment)
       HStack(spacing: 0) {

@@ -90,7 +90,9 @@ struct SettingsView: View {
     .environment(\.colorScheme, .dark)
     .ignoresSafeArea()
     .background(WindowVisibilityReader(isVisible: $isWindowVisible))
-    .task(id: LatencyKey(log: model.latencyLog.map(ObjectIdentifier.init), visible: isWindowVisible)) {
+    .task(
+      id: LatencyKey(log: model.latencyLog.map(ObjectIdentifier.init), visible: isWindowVisible)
+    ) {
       guard let log = model.latencyLog else {
         latency.latest = [:]
         return
@@ -181,7 +183,8 @@ private struct SettingsSidebar: View {
       RoundedRectangle(cornerRadius: 12, style: .continuous)
         .fill(Obsidian.bg2)
         .overlay(
-          RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Obsidian.line))
+          RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Obsidian.line)
+        )
         .frame(height: Self.rowHeight)
         .offset(y: index * (Self.rowHeight + Self.rowGap))
         .animation(Obsidian.slide, value: navigation.tab)
@@ -307,7 +310,10 @@ private struct BrandOrb: View {
       context.fill(
         disc,
         with: .radialGradient(
-          Gradient(colors: [Color(red: 30 / 255, green: 33 / 255, blue: 39 / 255), Color(red: 7 / 255, green: 8 / 255, blue: 10 / 255)]),
+          Gradient(colors: [
+            Color(red: 30 / 255, green: 33 / 255, blue: 39 / 255),
+            Color(red: 7 / 255, green: 8 / 255, blue: 10 / 255),
+          ]),
           center: CGPoint(x: center.x - 4, y: center.y - 6), startRadius: 2,
           endRadius: size.width / 2))
       for index in 0..<6 {
@@ -324,7 +330,9 @@ private struct BrandOrb: View {
         context.fill(
           Path(ellipseIn: drop),
           with: .radialGradient(
-            Gradient(colors: [Color(red: 0.96, green: 0.98, blue: 1), Color(red: 0.56, green: 0.76, blue: 0.97)]),
+            Gradient(colors: [
+              Color(red: 0.96, green: 0.98, blue: 1), Color(red: 0.56, green: 0.76, blue: 0.97),
+            ]),
             center: CGPoint(x: point.x - 0.5, y: point.y - 0.6), startRadius: 0, endRadius: 1.7))
       }
     }
@@ -352,7 +360,9 @@ private struct KeysPage: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Obsidian.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(
+          Obsidian.warn.opacity(0.1), in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
         .padding(.bottom, 14)
       }
       KeyBlock(
@@ -364,7 +374,9 @@ private struct KeysPage: View {
     } note: {
       SettingsNote(
         icon: .lock, lead: "Keys live in the macOS Keychain.",
-        text: "They are never shown again once saved, and are sent only to the provider they belong to.")
+        text:
+          "They are never shown again once saved, and are sent only to the provider they belong to."
+      )
     }
   }
 }
@@ -467,7 +479,9 @@ private struct AssistantPage: View {
   @Bindable var model: AppModel
 
   var body: some View {
-    SettingsPage(title: "Assistant", subtitle: "The model behind suggestions, and how long it thinks.") {
+    SettingsPage(
+      title: "Assistant", subtitle: "The model behind suggestions, and how long it thinks."
+    ) {
       SettingsLine(label: "Model", description: "Which Claude writes suggestions.") {
         modelControl
       }
@@ -500,7 +514,8 @@ private struct AssistantPage: View {
         icon: .info, lead: nil,
         text:
           "Low effort shows suggestions fastest; higher levels think longer before the first "
-          + "one appears. Without an Anthropic key, Akkad shows the transcript and translation only.")
+          + "one appears. Without an Anthropic key, Akkad shows the transcript and translation only."
+      )
     }
     .task { await model.loadClaudeModels() }
     .onChange(of: model.settings.llmModel) { _, _ in snapEffort() }
@@ -516,7 +531,8 @@ private struct AssistantPage: View {
           .padding(.horizontal, 14)
           .frame(width: 220, height: 36)
           .background(Obsidian.bg0, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-          .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Obsidian.line))
+          .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(Obsidian.line))
         if let status = statusText {
           HStack(spacing: 4) {
             Text(status)
@@ -560,7 +576,8 @@ private struct AssistantPage: View {
           .background(Obsidian.bg0, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
           .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-              .strokeBorder(hover ? Color.white.opacity(0.16) : Obsidian.line))
+              .strokeBorder(hover ? Color.white.opacity(0.16) : Obsidian.line)
+          )
           .contentShape(Rectangle())
         }
       }

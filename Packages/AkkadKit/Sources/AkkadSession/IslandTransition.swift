@@ -143,12 +143,18 @@ public struct IslandTransition: Equatable, Sendable {
     let d = duration(style, opens: opens)
     let t = played * pace(style, opens: opens)
     switch style {
-    case .drop: return opens ? IslandTransitionFrame.dropOpenGrowth(t) : IslandTransitionFrame.dropCloseGrowth(t)
+    case .drop:
+      return opens
+        ? IslandTransitionFrame.dropOpenGrowth(t) : IslandTransitionFrame.dropCloseGrowth(t)
     case .capsule:
-      let (wide, tall) = opens ? IslandTransitionFrame.capsuleOpenGrowth(t) : IslandTransitionFrame.capsuleCloseGrowth(t)
+      let (wide, tall) =
+        opens
+        ? IslandTransitionFrame.capsuleOpenGrowth(t) : IslandTransitionFrame.capsuleCloseGrowth(t)
       return (wide + tall) / 2
     case .bridge:
-      let (drip, spread) = opens ? IslandTransitionFrame.bridgeOpenGrowth(t) : IslandTransitionFrame.bridgeCloseGrowth(t)
+      let (drip, spread) =
+        opens
+        ? IslandTransitionFrame.bridgeOpenGrowth(t) : IslandTransitionFrame.bridgeCloseGrowth(t)
       return (drip + spread) / 2
     case .fade, .particles: return opens ? played / d : 1 - played / d
     }
@@ -278,7 +284,8 @@ public struct IslandTransitionFrame: Equatable, Sendable {
     frame.orbOffset = open ? geometry.shift : 0
     frame.glass = open ? 1 : 0
     frame.content = open ? 1 : 0
-    frame.outline = .box(geometry.card.insetBy(dx: -2, dy: -2), near: geometry.nearRadius, far: geometry.farRadius)
+    frame.outline = .box(
+      geometry.card.insetBy(dx: -2, dy: -2), near: geometry.nearRadius, far: geometry.farRadius)
     return frame
   }
 
@@ -351,7 +358,8 @@ public struct IslandTransitionFrame: Equatable, Sendable {
     // The orb's own shape (a wave as they speak) gives way over the first 150 ms and comes
     // back over the last.
     frame.ownsDrops =
-      style == .fade ? 0 : (turned ? 1 : smooth(0, 0.15, t)) * (1 - smooth(duration - 0.15, duration, t))
+      style == .fade
+      ? 0 : (turned ? 1 : smooth(0, 0.15, t)) * (1 - smooth(duration - 0.15, duration, t))
     return frame
   }
 
@@ -415,7 +423,8 @@ extension IslandTransitionFrame {
     let card = geometry.card.insetBy(dx: -2, dy: -2)
     let start = CGRect(x: orb.x - r, y: orb.y - r, width: 2 * r, height: 2 * r)
     return .box(
-      lerp(start, card, g), near: mix(r, geometry.nearRadius, g), far: mix(r, geometry.farRadius, g))
+      lerp(start, card, g), near: mix(r, geometry.nearRadius, g), far: mix(r, geometry.farRadius, g)
+    )
   }
 
   /// The drops merge into one as the glass comes out of it, and bloom again as it fills.
@@ -536,7 +545,9 @@ extension IslandTransitionFrame {
     let maxX = mix(orbX + r, card.maxX, wide)
     let maxY = mix(r, card.maxY, tall)
     return .box(
-      CGRect(x: rect.minX, y: rect.minY, width: max(maxX - rect.minX, 0), height: max(maxY - rect.minY, 0)),
+      CGRect(
+        x: rect.minX, y: rect.minY, width: max(maxX - rect.minX, 0),
+        height: max(maxY - rect.minY, 0)),
       near: mix(r, geometry.nearRadius, tall), far: mix(r, geometry.farRadius, tall))
   }
 
@@ -576,7 +587,8 @@ extension IslandTransitionFrame {
     frame.swell = 1 + swallow(t, at: 0.46, size: 0.32, ends: duration)
     frame.glass = bridgeGlass(drip: drip, spread: spread, geometry)
     frame.content = 1 - smooth(0, 0.14, t)
-    frame.outline = bridge(drip: drip, spread: spread, t: duration - t, orbX: frame.orbOffset, geometry)
+    frame.outline = bridge(
+      drip: drip, spread: spread, t: duration - t, orbX: frame.orbOffset, geometry)
     return frame
   }
 
@@ -590,7 +602,8 @@ extension IslandTransitionFrame {
     let fall = min(104, geometry.card.height * 0.42) * geometry.away
     let centre = CGPoint(x: orb.x, y: CGFloat(drip) * fall)
     let radius = mix(r, 46, drip)
-    let drop = CGRect(x: centre.x - radius, y: centre.y - radius, width: 2 * radius, height: 2 * radius)
+    let drop = CGRect(
+      x: centre.x - radius, y: centre.y - radius, width: 2 * radius, height: 2 * radius)
     let card = geometry.card.insetBy(dx: -2, dy: -2)
     // The thread thins as the drop falls away, and is gone once the card has spread.
     let neck = mix(r * 0.9, r * 0.45, min(max(drip, 0), 1)) * CGFloat(1 - smooth(0.6, 1, spread))

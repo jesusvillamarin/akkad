@@ -132,6 +132,9 @@ actor Recorder {
       record(segmenter.onCommitted(text), at: now)
     case .turnEnded, .connectionLost, .reconnected:
       break
+    case .failed(let reason):
+      // The stream ends right after: say why, or the run just looks short.
+      FileHandle.standardError.write(Data("speech provider failed: \(reason)\n".utf8))
     }
   }
 
